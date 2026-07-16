@@ -278,7 +278,7 @@ export default function BacktestWorkbench() {
     gainMaxPct: "10,15",
     volumeWindow: "5,10",
     volumeRatio: "0.55,0.67,0.8",
-    efficiencyLookback: "10,15,20",
+    efficiencyLookback: "5,10,15,20",
     holdingDays: "1,2,3",
     maxDailyEntries: "3,5",
     maxPositions: "8,10",
@@ -617,7 +617,7 @@ export default function BacktestWorkbench() {
                   <SweepField label="最高涨幅 %" value={sweepText.gainMaxPct} onChange={(value) => setSweepText((current) => ({ ...current, gainMaxPct: value }))} hint="例：10, 15" />
                   <SweepField label="成交量均线" value={sweepText.volumeWindow} onChange={(value) => setSweepText((current) => ({ ...current, volumeWindow: value }))} hint="整数：5, 10" />
                   <SweepField label="缩量系数" value={sweepText.volumeRatio} onChange={(value) => setSweepText((current) => ({ ...current, volumeRatio: value }))} hint="例：0.55, 0.67, 0.8" />
-                  {params.efficiencyEnabled && <SweepField label="效率回看日数" value={sweepText.efficiencyLookback} onChange={(value) => setSweepText((current) => ({ ...current, efficiencyLookback: value }))} hint="整数：10, 15, 20" />}
+                  {params.efficiencyEnabled && <SweepField label="效率回看日数" value={sweepText.efficiencyLookback} onChange={(value) => setSweepText((current) => ({ ...current, efficiencyLookback: value }))} hint="整数：5, 10, 15, 20, 30" />}
                   <SweepField label="持有交易日" value={sweepText.holdingDays} onChange={(value) => setSweepText((current) => ({ ...current, holdingDays: value }))} hint="整数：1, 2, 3" />
                   <SweepField label="每日入选数" value={sweepText.maxDailyEntries} onChange={(value) => setSweepText((current) => ({ ...current, maxDailyEntries: value }))} hint="整数：3, 5" />
                   <SweepField label="最大持仓数" value={sweepText.maxPositions} onChange={(value) => setSweepText((current) => ({ ...current, maxPositions: value }))} hint="整数：8, 10" />

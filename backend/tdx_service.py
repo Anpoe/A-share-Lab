@@ -28,7 +28,7 @@ DB_PATH = DATA_DIR / "market.duckdb"
 TEMP_DB_PATH = DATA_DIR / "market.importing.duckdb"
 EMA_PERIODS = (10, 20, 50, 60, 100, 120)
 VOLUME_PERIODS = (5, 10, 20)
-EFFICIENCY_PERIODS = (10, 15, 20, 30)
+EFFICIENCY_PERIODS = (5, 10, 15, 20, 30)
 ENTRY_PATTERN = re.compile(
     r"^(?:(sh)\\lday\\sh((?:600|601|603|605|688|689)\d{3})|(sz)\\lday\\sz((?:000|001|002|003|300|301)\d{3})|(bj)\\lday\\bj((?:43|83|87|92)\d{4}))\.day$",
     re.IGNORECASE,

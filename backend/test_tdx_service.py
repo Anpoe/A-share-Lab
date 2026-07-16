@@ -25,6 +25,27 @@ class TdxParserTests(unittest.TestCase):
         self.assertEqual(frame.iloc[0]["symbol"], "000001.SZ")
         self.assertAlmostEqual(frame.iloc[1]["close"], 10.9)
         self.assertAlmostEqual(frame.iloc[1]["gain_pct"], 3.8095238, places=5)
+        self.assertIn("effmax5", frame.columns)
+
+    def test_five_day_efficiency_lookback_excludes_current_day(self):
+        records = []
+        for offset, close in enumerate((1010, 1020, 1030, 1040, 1050, 1200)):
+            records.append(
+                struct.pack(
+                    "<iiiiifii",
+                    20260105 + offset,
+                    1000,
+                    max(1200, close),
+                    990,
+                    close,
+                    float(close * 1000),
+                    1000,
+                    0,
+                )
+            )
+        frame = parse_entry(io.BytesIO(b"".join(records)), "SZ", "000001")
+        self.assertAlmostEqual(frame.iloc[5]["effmax5"], 0.0005)
+        self.assertAlmostEqual(frame.iloc[5]["efficiency"], 0.002)
 
 
 if __name__ == "__main__":
