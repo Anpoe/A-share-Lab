@@ -1,0 +1,665 @@
+"use client";
+
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  BacktestResult,
+  DEFAULT_PARAMS,
+  EquityPoint,
+  MarketRow,
+  OptimizationMetric,
+  StrategyParams,
+  SweepDefinition,
+  createParameterGrid,
+  generateDemoData,
+  metricValue,
+  numberList,
+  parseMarketCsv,
+  runBacktest,
+  validateParams,
+} from "@/lib/backtest";
+
+type Tab = "manual" | "auto";
+type DataSource = "demo" | "csv" | "tdx";
+
+type TdxStatus = {
+  service: string;
+  zipPath: string;
+  zipExists: boolean;
+  zipSizeMb: number;
+  databaseExists: boolean;
+  rows?: number;
+  symbols?: number;
+  minDate?: string;
+  maxDate?: string;
+  importedAt?: string;
+  warnings: string[];
+  import: { running: boolean; progress: number; message: string; error: string };
+};
+
+const DATA_API = "http://127.0.0.1:8001/api";
+
+const money = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
+const number2 = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function classFor(value: number, inverse = false): string {
+  if (value === 0) return "metric-neutral";
+  return inverse ? (value < 0 ? "metric-good" : "metric-bad") : (value > 0 ? "metric-good" : "metric-bad");
+}
+
+function EquityChart({ points }: { points: EquityPoint[] }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || points.length < 2) return;
+    const draw = () => {
+      const width = canvas.clientWidth;
+      const height = 270;
+      const ratio = window.devicePixelRatio || 1;
+      canvas.width = width * ratio;
+      canvas.height = height * ratio;
+      const context = canvas.getContext("2d");
+      if (!context) return;
+      context.scale(ratio, ratio);
+      context.clearRect(0, 0, width, height);
+
+      const padding = { top: 18, right: 18, bottom: 26, left: 58 };
+      const values = points.map((point) => point.equity);
+      const min = Math.min(...values);
+      const max = Math.max(...values);
+      const range = Math.max(max - min, max * 0.01, 1);
+      const plotWidth = width - padding.left - padding.right;
+      const plotHeight = height - padding.top - padding.bottom;
+
+      context.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      context.fillStyle = "#7f8ca3";
+      context.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      context.lineWidth = 1;
+      for (let line = 0; line <= 4; line += 1) {
+        const y = padding.top + plotHeight * (line / 4);
+        context.beginPath();
+        context.moveTo(padding.left, y);
+        context.lineTo(width - padding.right, y);
+        context.stroke();
+        const label = max - range * (line / 4);
+        context.fillText(`${(label / 10_000).toFixed(1)}万`, 8, y + 4);
+      }
+
+      const xFor = (index: number) => padding.left + plotWidth * (index / (points.length - 1));
+      const yFor = (value: number) => padding.top + plotHeight * (1 - (value - min) / range);
+      const gradient = context.createLinearGradient(0, padding.top, 0, height - padding.bottom);
+      gradient.addColorStop(0, "rgba(255, 83, 94, 0.28)");
+      gradient.addColorStop(1, "rgba(255, 83, 94, 0.01)");
+      context.beginPath();
+      points.forEach((point, index) => {
+        const x = xFor(index);
+        const y = yFor(point.equity);
+        if (index === 0) context.moveTo(x, y);
+        else context.lineTo(x, y);
+      });
+      context.lineTo(xFor(points.length - 1), height - padding.bottom);
+      context.lineTo(xFor(0), height - padding.bottom);
+      context.closePath();
+      context.fillStyle = gradient;
+      context.fill();
+
+      context.beginPath();
+      points.forEach((point, index) => {
+        const x = xFor(index);
+        const y = yFor(point.equity);
+        if (index === 0) context.moveTo(x, y);
+        else context.lineTo(x, y);
+      });
+      context.strokeStyle = "#ff535e";
+      context.lineWidth = 2;
+      context.stroke();
+
+      context.fillStyle = "#7f8ca3";
+      context.fillText(points[0].date, padding.left, height - 7);
+      const lastLabel = points.at(-1)?.date ?? "";
+      const labelWidth = context.measureText(lastLabel).width;
+      context.fillText(lastLabel, width - padding.right - labelWidth, height - 7);
+    };
+    draw();
+    window.addEventListener("resize", draw);
+    return () => window.removeEventListener("resize", draw);
+  }, [points]);
+
+  return <canvas ref={canvasRef} className="equity-canvas" aria-label="账户权益曲线" />;
+}
+
+function MetricCards({ result }: { result: BacktestResult }) {
+  const metrics = result.metrics;
+  const cards = [
+    ["总收益", `${number2.format(metrics.totalReturnPct)}%`, classFor(metrics.totalReturnPct)],
+    ["年化收益", `${number2.format(metrics.annualizedReturnPct)}%`, classFor(metrics.annualizedReturnPct)],
+    ["最大回撤", `${number2.format(metrics.maxDrawdownPct)}%`, classFor(metrics.maxDrawdownPct, true)],
+    ["Calmar", number2.format(metrics.calmar), classFor(metrics.calmar)],
+    ["Sharpe", number2.format(metrics.sharpe), classFor(metrics.sharpe)],
+    ["胜率", `${number2.format(metrics.winRatePct)}%`, "metric-neutral"],
+  ];
+  return (
+    <div className="metric-grid">
+      {cards.map(([label, value, valueClass]) => (
+        <article className="metric-card" key={label}>
+          <span>{label}</span>
+          <strong className={valueClass}>{value}</strong>
+        </article>
+      ))}
+    </div>
+  );
+}
+
+function ResultView({ result }: { result: BacktestResult }) {
+  return (
+    <div className="result-stack">
+      <MetricCards result={result} />
+      <section className="panel chart-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">EQUITY CURVE</span>
+            <h2>账户权益曲线</h2>
+          </div>
+          <div className="chart-summary">
+            <span>期末权益</span>
+            <strong>¥{money.format(result.metrics.finalEquity)}</strong>
+          </div>
+        </div>
+        <EquityChart points={result.equityCurve} />
+      </section>
+
+      <section className="panel">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">TRADE LOG</span>
+            <h2>交易明细</h2>
+          </div>
+          <div className="compact-stats">
+            <span>信号 {result.metrics.signalCount}</span>
+            <span>完成交易 {result.metrics.tradeCount}</span>
+            <span>跳过 {result.metrics.skippedEntries}</span>
+          </div>
+        </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>股票</th><th>信号日</th><th>买入日</th><th>卖出日</th><th>买入价</th><th>卖出价</th><th>收益率</th><th>盈亏</th>
+              </tr>
+            </thead>
+            <tbody>
+              {result.trades.slice().reverse().slice(0, 100).map((trade, index) => (
+                <tr key={`${trade.symbol}-${trade.entryDate}-${index}`}>
+                  <td className="symbol-cell">{trade.symbol}</td>
+                  <td>{trade.signalDate}</td>
+                  <td>{trade.entryDate}</td>
+                  <td>{trade.exitDate}</td>
+                  <td>{trade.entryPrice.toFixed(3)}</td>
+                  <td>{trade.exitPrice.toFixed(3)}</td>
+                  <td className={classFor(trade.returnPct)}>{trade.returnPct.toFixed(2)}%</td>
+                  <td className={classFor(trade.pnl)}>¥{money.format(trade.pnl)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!result.trades.length && <div className="empty-table">当前条件没有产生完整交易，请放宽筛选条件。</div>}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function NumberControl({
+  label,
+  value,
+  onChange,
+  step = 1,
+  min,
+  suffix,
+}: {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+  step?: number;
+  min?: number;
+  suffix?: string;
+}) {
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <div className="input-shell">
+        <input type="number" value={value} min={min} step={step} onChange={(event) => onChange(Number(event.target.value))} />
+        {suffix && <em>{suffix}</em>}
+      </div>
+    </label>
+  );
+}
+
+function Toggle({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className="toggle-row">
+      <span>{label}</span>
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <i aria-hidden="true" />
+    </label>
+  );
+}
+
+function SweepField({ label, value, onChange, hint }: { label: string; value: string; onChange: (value: string) => void; hint: string }) {
+  return (
+    <label className="sweep-field">
+      <span>{label}</span>
+      <input value={value} onChange={(event) => onChange(event.target.value)} />
+      <small>{hint}</small>
+    </label>
+  );
+}
+
+export default function BacktestWorkbench() {
+  const [rows, setRows] = useState<MarketRow[]>(() => generateDemoData());
+  const [dataName, setDataName] = useState("内置演示数据（非真实行情）");
+  const [dataSource, setDataSource] = useState<DataSource>("demo");
+  const [tdxStatus, setTdxStatus] = useState<TdxStatus | null>(null);
+  const [tdxImporting, setTdxImporting] = useState(false);
+  const [realStartDate, setRealStartDate] = useState("2018-01-01");
+  const [realEndDate, setRealEndDate] = useState("2026-07-16");
+  const [params, setParams] = useState<StrategyParams>(DEFAULT_PARAMS);
+  const [tab, setTab] = useState<Tab>("manual");
+  const [manualResult, setManualResult] = useState<BacktestResult | null>(null);
+  const [autoResults, setAutoResults] = useState<BacktestResult[]>([]);
+  const [error, setError] = useState("");
+  const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const cancelRef = useRef(false);
+  const [metric, setMetric] = useState<OptimizationMetric>("calmar");
+  const [sweepText, setSweepText] = useState({
+    priceMin: "3,5",
+    gainMinPct: "2,3,4",
+    gainMaxPct: "10,15",
+    volumeWindow: "5,10",
+    volumeRatio: "0.55,0.67,0.8",
+    efficiencyLookback: "10,15,20",
+    holdingDays: "1,2,3",
+    maxDailyEntries: "3,5",
+    maxPositions: "8,10",
+  });
+
+  const dataSummary = useMemo(() => {
+    const dates = [...new Set(rows.map((row) => row.date))].sort();
+    return {
+      stocks: new Set(rows.map((row) => row.symbol)).size,
+      rows: rows.length,
+      first: dates[0] ?? "—",
+      last: dates.at(-1) ?? "—",
+    };
+  }, [rows]);
+
+  const sweep = useMemo<SweepDefinition>(() => ({
+    priceMin: numberList(sweepText.priceMin),
+    gainMinPct: numberList(sweepText.gainMinPct),
+    gainMaxPct: numberList(sweepText.gainMaxPct),
+    ...(params.volumeEnabled ? {
+      volumeWindow: numberList(sweepText.volumeWindow, true),
+      volumeRatio: numberList(sweepText.volumeRatio),
+    } : {}),
+    ...(params.efficiencyEnabled ? { efficiencyLookback: numberList(sweepText.efficiencyLookback, true) } : {}),
+    holdingDays: numberList(sweepText.holdingDays, true),
+    maxDailyEntries: numberList(sweepText.maxDailyEntries, true),
+    maxPositions: numberList(sweepText.maxPositions, true),
+  }), [params.efficiencyEnabled, params.volumeEnabled, sweepText]);
+
+  const combinationCount = useMemo(() => createParameterGrid(params, sweep).length, [params, sweep]);
+  const update = <K extends keyof StrategyParams>(key: K, value: StrategyParams[K]) => {
+    setParams((current) => ({ ...current, [key]: value }));
+  };
+
+  const fetchTdxStatus = async () => {
+    const response = await fetch(`${DATA_API}/tdx/status`, { cache: "no-store" });
+    if (!response.ok) throw new Error("本地TDX数据服务没有响应");
+    const status = await response.json() as TdxStatus;
+    setTdxStatus(status);
+    if (status.maxDate) setRealEndDate((current) => current === "2026-07-16" ? status.maxDate! : current);
+    return status;
+  };
+
+  useEffect(() => {
+    fetchTdxStatus().catch(() => setTdxStatus(null));
+  }, []);
+
+  const handleFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      setError("");
+      const parsed = parseMarketCsv(await file.text());
+      setRows(parsed);
+      setDataName(file.name);
+      setDataSource("csv");
+      setManualResult(null);
+      setAutoResults([]);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "CSV 读取失败");
+    } finally {
+      event.target.value = "";
+    }
+  };
+
+  const requestRealBacktest = async (selectedParams: StrategyParams, detailed = true) => {
+    const response = await fetch(`${DATA_API}/tdx/backtest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ params: selectedParams, startDate: realStartDate, endDate: realEndDate, detailed }),
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.detail ?? "TDX回测失败");
+    return payload as BacktestResult;
+  };
+
+  const runManual = async () => {
+    try {
+      setError("");
+      const validation = validateParams(params);
+      if (validation.length) throw new Error(validation.join("；"));
+      setRunning(true);
+      setManualResult(dataSource === "tdx" ? await requestRealBacktest(params) : runBacktest(rows, params));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "回测运行失败");
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const importTdxData = async () => {
+    try {
+      setError("");
+      setTdxImporting(true);
+      const response = await fetch(`${DATA_API}/tdx/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ zipPath: tdxStatus?.zipPath }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.detail ?? "无法启动TDX导入");
+      for (let attempt = 0; attempt < 1800; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        const status = await fetchTdxStatus();
+        if (!status.import.running) {
+          if (status.import.error) throw new Error(status.import.error);
+          if (status.databaseExists) {
+            setDataSource("tdx");
+            setDataName("TDX沪深京真实日线");
+          }
+          break;
+        }
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "TDX导入失败");
+    } finally {
+      setTdxImporting(false);
+    }
+  };
+
+  const runOptimization = async () => {
+    const grid = createParameterGrid(params, sweep);
+    if (!grid.length) {
+      setError("没有有效参数组合，请检查候选值。 ");
+      return;
+    }
+    const maxCombinations = dataSource === "tdx" ? 500 : 5000;
+    if (grid.length > maxCombinations) {
+      setError(`当前有 ${grid.length} 组组合，${dataSource === "tdx" ? "真实全市场" : "浏览器"}模式暂时限制在 ${maxCombinations} 组以内。`);
+      return;
+    }
+    setError("");
+    setRunning(true);
+    setProgress(0);
+    setAutoResults([]);
+    cancelRef.current = false;
+    const results: BacktestResult[] = [];
+    try {
+      if (dataSource === "tdx") {
+        for (let index = 0; index < grid.length; index += 10) {
+          if (cancelRef.current) break;
+          const batch = grid.slice(index, index + 10);
+          const response = await fetch(`${DATA_API}/tdx/optimize`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jobs: batch.map((jobParams) => ({ params: jobParams, startDate: realStartDate, endDate: realEndDate, detailed: false })) }),
+          });
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.detail ?? "TDX参数遍历失败");
+          results.push(...payload.results as BacktestResult[]);
+          setProgress((Math.min(index + batch.length, grid.length) / grid.length) * 100);
+        }
+      } else {
+        for (let index = 0; index < grid.length; index += 1) {
+          if (cancelRef.current) break;
+          results.push(runBacktest(rows, grid[index]));
+          if (index % 5 === 0 || index === grid.length - 1) {
+            setProgress(((index + 1) / grid.length) * 100);
+            await new Promise((resolve) => window.setTimeout(resolve, 0));
+          }
+        }
+      }
+      results.sort((a, b) => metricValue(b, metric) - metricValue(a, metric));
+      setAutoResults(results.slice(0, 50));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "参数遍历失败");
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const applyResult = async (result: BacktestResult) => {
+    setParams(result.params);
+    setTab("manual");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    if (dataSource === "tdx") {
+      try {
+        setRunning(true);
+        setManualResult(await requestRealBacktest(result.params));
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "读取组合明细失败");
+      } finally {
+        setRunning(false);
+      }
+    } else {
+      setManualResult(result);
+    }
+  };
+
+  const best = autoResults[0];
+
+  return (
+    <main className="app-shell">
+      <header className="topbar">
+        <div className="brand-mark">A</div>
+        <div className="brand-copy">
+          <strong>A股策略实验室</strong>
+          <span>ENTRY LAB · 日线回测第一阶段</span>
+        </div>
+        <div className="data-pill">
+          <i />
+          <span>{dataName}</span>
+          <strong>{dataSource === "tdx" ? `${money.format(tdxStatus?.symbols ?? 0)}只 · ${money.format(tdxStatus?.rows ?? 0)}行` : `${dataSummary.stocks}只 · ${money.format(dataSummary.rows)}行`}</strong>
+        </div>
+      </header>
+
+      <div className="workspace">
+        <aside className="sidebar">
+          <section className="side-section data-section">
+            <div className="side-title"><span>01</span><h2>行情数据</h2></div>
+            <label className="upload-button">
+              导入 CSV 行情
+              <input type="file" accept=".csv,text/csv" onChange={handleFile} />
+            </label>
+            <button className="ghost-button" type="button" onClick={() => {
+              setRows(generateDemoData());
+              setDataName("内置演示数据（非真实行情）");
+              setDataSource("demo");
+              setManualResult(null);
+              setAutoResults([]);
+            }}>恢复演示数据</button>
+            <button className={`tdx-button ${dataSource === "tdx" ? "selected" : ""}`} type="button" disabled={!tdxStatus || tdxImporting} onClick={() => {
+              if (tdxStatus?.databaseExists) {
+                setDataSource("tdx");
+                setDataName("TDX沪深京真实日线");
+                setManualResult(null);
+                setAutoResults([]);
+              } else {
+                void importTdxData();
+              }
+            }}>
+              {!tdxStatus ? "TDX数据服务未启动" : tdxImporting || tdxStatus.import.running ? `正在导入 ${tdxStatus.import.progress.toFixed(0)}%` : tdxStatus.databaseExists ? "使用TDX真实日线" : "导入 hsjday.zip"}
+            </button>
+            <div className="data-range"><span>{dataSource === "tdx" ? tdxStatus?.minDate : dataSummary.first}</span><b>→</b><span>{dataSource === "tdx" ? tdxStatus?.maxDate : dataSummary.last}</span></div>
+            {dataSource === "tdx" && <div className="real-date-range">
+              <label><span>回测开始</span><input type="date" value={realStartDate} min={tdxStatus?.minDate} max={realEndDate} onChange={(event) => setRealStartDate(event.target.value)} /></label>
+              <label><span>回测结束</span><input type="date" value={realEndDate} min={realStartDate} max={tdxStatus?.maxDate} onChange={(event) => setRealEndDate(event.target.value)} /></label>
+            </div>}
+            <p>必需列：date、symbol、open、high、low、close、volume；amount、市值和交易状态为可选列。</p>
+            {dataSource === "tdx" && <p className="tdx-warning">真实TDX包不含历史ST名称和市值；当前忽略ST开关，市值筛选需保持关闭。</p>}
+          </section>
+
+          <section className="side-section">
+            <div className="side-title"><span>02</span><h2>入场筛选</h2></div>
+            <div className="two-columns">
+              <NumberControl label="最低价格" value={params.priceMin} onChange={(value) => update("priceMin", value)} step={0.5} suffix="元" />
+              <NumberControl label="最高价格" value={params.priceMax} onChange={(value) => update("priceMax", value)} step={1} suffix="元" />
+              <NumberControl label="最低涨幅" value={params.gainMinPct} onChange={(value) => update("gainMinPct", value)} step={0.5} suffix="%" />
+              <NumberControl label="最高涨幅" value={params.gainMaxPct} onChange={(value) => update("gainMaxPct", value)} step={0.5} suffix="%" />
+            </div>
+            <Toggle label="排除涨停" checked={params.excludeLimitUp} onChange={(value) => update("excludeLimitUp", value)} />
+            <Toggle label="排除 ST / *ST" checked={params.excludeSt} onChange={(value) => update("excludeSt", value)} />
+            <Toggle label="启用历史市值" checked={params.marketCapEnabled} onChange={(value) => update("marketCapEnabled", value)} />
+            {params.marketCapEnabled && <div className="two-columns nested-controls">
+              <NumberControl label="最低市值" value={params.marketCapMinYi} onChange={(value) => update("marketCapMinYi", value)} suffix="亿" />
+              <NumberControl label="最高市值" value={params.marketCapMaxYi} onChange={(value) => update("marketCapMaxYi", value)} suffix="亿" />
+            </div>}
+          </section>
+
+          <section className="side-section">
+            <div className="side-title"><span>03</span><h2>量价与趋势</h2></div>
+            <Toggle label="缩量筛选" checked={params.volumeEnabled} onChange={(value) => update("volumeEnabled", value)} />
+            {params.volumeEnabled && <div className="two-columns nested-controls">
+              <NumberControl label="成交量均线" value={params.volumeWindow} onChange={(value) => update("volumeWindow", Math.round(value))} min={2} suffix="日" />
+              <NumberControl label="缩量系数" value={params.volumeRatio} onChange={(value) => update("volumeRatio", value)} step={0.01} />
+            </div>}
+            <Toggle label="(C-O)/Volume 局部最大" checked={params.efficiencyEnabled} onChange={(value) => update("efficiencyEnabled", value)} />
+            {params.efficiencyEnabled && <div className="nested-controls">
+              <NumberControl label="局部最大值回看" value={params.efficiencyLookback} onChange={(value) => update("efficiencyLookback", Math.round(value))} min={2} suffix="日" />
+            </div>}
+            <Toggle label="EMA 多头趋势" checked={params.emaEnabled} onChange={(value) => update("emaEnabled", value)} />
+            {params.emaEnabled && <div className="three-columns nested-controls">
+              <NumberControl label="短" value={params.emaShort} onChange={(value) => update("emaShort", Math.round(value))} />
+              <NumberControl label="中" value={params.emaMedium} onChange={(value) => update("emaMedium", Math.round(value))} />
+              <NumberControl label="长" value={params.emaLong} onChange={(value) => update("emaLong", Math.round(value))} />
+            </div>}
+          </section>
+
+          <section className="side-section">
+            <div className="side-title"><span>04</span><h2>持仓与成交</h2></div>
+            <div className="two-columns">
+              <NumberControl label="每日最多入选" value={params.maxDailyEntries} onChange={(value) => update("maxDailyEntries", Math.round(value))} min={0} suffix="只" />
+              <NumberControl label="最大持仓" value={params.maxPositions} onChange={(value) => update("maxPositions", Math.round(value))} min={1} suffix="只" />
+              <NumberControl label="买入后持有" value={params.holdingDays} onChange={(value) => update("holdingDays", Math.round(value))} min={1} suffix="日" />
+              <NumberControl label="滑点" value={params.slippageBps} onChange={(value) => update("slippageBps", value)} step={1} suffix="bp" />
+            </div>
+            <NumberControl label="初始资金" value={params.initialCapital} onChange={(value) => update("initialCapital", value)} step={100000} suffix="元" />
+            <p className="rule-note">T日收盘产生信号，T+1日开盘买入；持有1日表示再下一个交易日开盘卖出。</p>
+          </section>
+        </aside>
+
+        <section className="content">
+          <div className="hero-row">
+            <div>
+              <span className="eyebrow">BACKTEST CONTROL</span>
+              <h1>先验证入场，再寻找稳定参数</h1>
+              <p>手动模式用于理解单组参数，自动模式对候选值做笛卡尔积遍历。两者使用同一个成交引擎。</p>
+            </div>
+            <div className="timing-card"><span>当前出场</span><strong>持有 {params.holdingDays} 个交易日</strong><small>下一可交易日开盘成交</small></div>
+          </div>
+
+          <nav className="tabs" aria-label="回测模式">
+            <button className={tab === "manual" ? "active" : ""} type="button" onClick={() => setTab("manual")}>手动回测</button>
+            <button className={tab === "auto" ? "active" : ""} type="button" onClick={() => setTab("auto")}>自动遍历 <span>{combinationCount}</span></button>
+          </nav>
+
+          {error && <div className="error-banner">{error}</div>}
+
+          {tab === "manual" && (
+            <>
+              <section className="run-strip">
+                <div><strong>当前参数检查</strong><span>{validateParams(params).length ? validateParams(params).join("；") : "参数有效，可以运行"}</span></div>
+                <button className="primary-button" type="button" disabled={running} onClick={runManual}>{running ? "正在计算…" : "运行本组参数"}</button>
+              </section>
+              {manualResult ? <ResultView result={manualResult} /> : (
+                <section className="empty-state panel">
+                  <span>MANUAL TEST</span>
+                  <h2>调整左侧参数，然后运行第一组回测</h2>
+                  <p>演示数据只用于确认功能和流程，正式比较参数前请导入真实的历史行情。</p>
+                </section>
+              )}
+            </>
+          )}
+
+          {tab === "auto" && (
+            <div className="auto-layout">
+              <section className="panel sweep-panel">
+                <div className="panel-heading">
+                  <div><span className="eyebrow">PARAMETER GRID</span><h2>候选参数空间</h2></div>
+                  <div className="combo-badge"><strong>{combinationCount}</strong><span>有效组合</span></div>
+                </div>
+                <p className="panel-description">用逗号分隔候选值。未列出的参数保持左侧当前值；无效组合会自动跳过。</p>
+                <div className="sweep-grid">
+                  <SweepField label="最低价格" value={sweepText.priceMin} onChange={(value) => setSweepText((current) => ({ ...current, priceMin: value }))} hint="例：3, 5, 8" />
+                  <SweepField label="最低涨幅 %" value={sweepText.gainMinPct} onChange={(value) => setSweepText((current) => ({ ...current, gainMinPct: value }))} hint="例：2, 3, 4" />
+                  <SweepField label="最高涨幅 %" value={sweepText.gainMaxPct} onChange={(value) => setSweepText((current) => ({ ...current, gainMaxPct: value }))} hint="例：10, 15" />
+                  <SweepField label="成交量均线" value={sweepText.volumeWindow} onChange={(value) => setSweepText((current) => ({ ...current, volumeWindow: value }))} hint="整数：5, 10" />
+                  <SweepField label="缩量系数" value={sweepText.volumeRatio} onChange={(value) => setSweepText((current) => ({ ...current, volumeRatio: value }))} hint="例：0.55, 0.67, 0.8" />
+                  {params.efficiencyEnabled && <SweepField label="效率回看日数" value={sweepText.efficiencyLookback} onChange={(value) => setSweepText((current) => ({ ...current, efficiencyLookback: value }))} hint="整数：10, 15, 20" />}
+                  <SweepField label="持有交易日" value={sweepText.holdingDays} onChange={(value) => setSweepText((current) => ({ ...current, holdingDays: value }))} hint="整数：1, 2, 3" />
+                  <SweepField label="每日入选数" value={sweepText.maxDailyEntries} onChange={(value) => setSweepText((current) => ({ ...current, maxDailyEntries: value }))} hint="整数：3, 5" />
+                  <SweepField label="最大持仓数" value={sweepText.maxPositions} onChange={(value) => setSweepText((current) => ({ ...current, maxPositions: value }))} hint="整数：8, 10" />
+                </div>
+                <div className="optimizer-footer">
+                  <label className="metric-select"><span>排序目标</span><select value={metric} onChange={(event) => setMetric(event.target.value as OptimizationMetric)}>
+                    <option value="calmar">Calmar（推荐）</option>
+                    <option value="annualizedReturnPct">年化收益</option>
+                    <option value="totalReturnPct">总收益</option>
+                    <option value="sharpe">Sharpe</option>
+                    <option value="winRatePct">胜率</option>
+                  </select></label>
+                  {!running ? <button className="primary-button" type="button" onClick={runOptimization}>开始遍历</button> : <button className="stop-button" type="button" onClick={() => { cancelRef.current = true; }}>停止遍历</button>}
+                </div>
+                {running && <div className="progress-row"><div><i style={{ width: `${progress}%` }} /></div><span>{progress.toFixed(0)}%</span></div>}
+              </section>
+
+              {best && <section className="best-card">
+                <div><span>当前最佳 · {metric}</span><strong>{number2.format(metricValue(best, metric))}</strong></div>
+                <div className="best-params">
+                  <span>价格≥{best.params.priceMin}</span><span>涨幅{best.params.gainMinPct}～{best.params.gainMaxPct}%</span><span>量比{best.params.volumeRatio}</span><span>持有{best.params.holdingDays}日</span>
+                </div>
+                <button type="button" onClick={() => applyResult(best)}>应用并查看明细</button>
+              </section>}
+
+              {autoResults.length > 0 && <section className="panel ranking-panel">
+                <div className="panel-heading"><div><span className="eyebrow">TOP 50</span><h2>参数组合排名</h2></div><span className="muted">仅展示本次遍历前50组</span></div>
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>#</th><th>最低价</th><th>涨幅区间</th><th>量均线</th><th>量比</th><th>持有</th><th>年化</th><th>回撤</th><th>Calmar</th><th>交易数</th><th /></tr></thead>
+                    <tbody>{autoResults.map((result, index) => <tr key={`${index}-${result.params.priceMin}-${result.params.volumeRatio}-${result.params.holdingDays}`}>
+                      <td className="rank-cell">{index + 1}</td><td>{result.params.priceMin}</td><td>{result.params.gainMinPct}～{result.params.gainMaxPct}%</td><td>MA{result.params.volumeWindow}</td><td>{result.params.volumeRatio}</td><td>{result.params.holdingDays}日</td><td className={classFor(result.metrics.annualizedReturnPct)}>{result.metrics.annualizedReturnPct.toFixed(2)}%</td><td className="metric-bad">{result.metrics.maxDrawdownPct.toFixed(2)}%</td><td>{result.metrics.calmar.toFixed(2)}</td><td>{result.metrics.tradeCount}</td><td><button className="table-action" type="button" onClick={() => applyResult(result)}>查看</button></td>
+                    </tr>)}</tbody>
+                  </table>
+                </div>
+              </section>}
+
+              {!running && !autoResults.length && <section className="empty-state panel"><span>AUTO SEARCH</span><h2>设置候选值，遍历所有有效组合</h2><p>第一阶段最多运行5000组；结果可按Calmar、收益、Sharpe或胜率排序。</p></section>}
+            </div>
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}

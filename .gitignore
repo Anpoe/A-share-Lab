@@ -1,0 +1,29 @@
+# Local market data and generated databases
+/hsjday.zip
+/data/tdx/
+*.duckdb
+*.duckdb.wal
+
+# Python
+/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node / Next.js
+**/node_modules/
+/webui/.next/
+/webui/out/
+*.tsbuildinfo
+
+# Runtime files
+*.log
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
