@@ -20,6 +20,16 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from local_store import (
+    delete_history,
+    delete_preset,
+    get_history,
+    list_history,
+    list_presets,
+    save_history,
+    save_preset,
+)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ZIP = ROOT / "hsjday.zip"
@@ -62,12 +72,28 @@ class OptimizeRequest(BaseModel):
     jobs: list[BacktestRequest]
 
 
-app = FastAPI(title="A股策略实验室本地数据服务", version="0.2.0")
+class PresetSaveRequest(BaseModel):
+    name: str
+    params: dict[str, Any]
+
+
+class HistorySaveRequest(BaseModel):
+    mode: str
+    source: str
+    startDate: str | None = None
+    endDate: str | None = None
+    params: dict[str, Any]
+    metrics: dict[str, Any]
+    result: dict[str, Any]
+    summary: dict[str, Any] | None = None
+
+
+app = FastAPI(title="A股策略实验室本地数据服务", version="0.3.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -619,6 +645,63 @@ def background_import(path: Path) -> None:
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/presets")
+def presets() -> dict[str, Any]:
+    return {"items": list_presets()}
+
+
+@app.post("/api/presets")
+def create_or_update_preset(request: PresetSaveRequest) -> dict[str, Any]:
+    try:
+        return save_preset(request.name, request.params)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/presets/{preset_id}")
+def remove_preset(preset_id: int) -> dict[str, bool]:
+    if not delete_preset(preset_id):
+        raise HTTPException(status_code=404, detail="找不到参数预设")
+    return {"deleted": True}
+
+
+@app.get("/api/history")
+def history(limit: int = 100) -> dict[str, Any]:
+    return {"items": list_history(limit)}
+
+
+@app.get("/api/history/{history_id}")
+def history_detail(history_id: int) -> dict[str, Any]:
+    try:
+        return get_history(history_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="找不到回测历史") from exc
+
+
+@app.post("/api/history")
+def create_history(request: HistorySaveRequest) -> dict[str, Any]:
+    try:
+        return save_history(
+            mode=request.mode,
+            source=request.source,
+            start_date=request.startDate,
+            end_date=request.endDate,
+            params=request.params,
+            metrics=request.metrics,
+            result=request.result,
+            summary=request.summary,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/history/{history_id}")
+def remove_history(history_id: int) -> dict[str, bool]:
+    if not delete_history(history_id):
+        raise HTTPException(status_code=404, detail="找不到回测历史")
+    return {"deleted": True}
 
 
 @app.get("/api/tdx/status")

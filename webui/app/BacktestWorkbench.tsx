@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BacktestResult,
   DEFAULT_PARAMS,
@@ -18,8 +18,36 @@ import {
   validateParams,
 } from "@/lib/backtest";
 
-type Tab = "manual" | "auto";
+type Tab = "manual" | "auto" | "history";
 type DataSource = "demo" | "csv" | "tdx";
+
+type LocalPreset = {
+  id: number;
+  name: string;
+  params: StrategyParams;
+  createdAt: string;
+  updatedAt: string;
+};
+
+type HistoryItem = {
+  id: number;
+  mode: "manual" | "optimization";
+  source: DataSource;
+  startDate: string | null;
+  endDate: string | null;
+  params: StrategyParams;
+  metrics: BacktestResult["metrics"];
+  summary: { dataName?: string; metric?: OptimizationMetric; combinationCount?: number; completedCount?: number };
+  createdAt: string;
+};
+
+type HistoryDetail = HistoryItem & {
+  result: BacktestResult | {
+    results: BacktestResult[];
+    metric: OptimizationMetric;
+    combinationCount: number;
+  };
+};
 
 type TdxStatus = {
   service: string;
@@ -36,7 +64,7 @@ type TdxStatus = {
   import: { running: boolean; progress: number; message: string; error: string };
 };
 
-const DATA_API = "http://127.0.0.1:8001/api";
+const DATA_API = "/local-api";
 
 const money = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
 const number2 = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -268,10 +296,15 @@ export default function BacktestWorkbench() {
   const [manualResult, setManualResult] = useState<BacktestResult | null>(null);
   const [autoResults, setAutoResults] = useState<BacktestResult[]>([]);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
   const cancelRef = useRef(false);
   const [metric, setMetric] = useState<OptimizationMetric>("calmar");
+  const [presetName, setPresetName] = useState("");
+  const [presets, setPresets] = useState<LocalPreset[]>([]);
+  const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
+  const [storageBusy, setStorageBusy] = useState(false);
   const [sweepText, setSweepText] = useState({
     priceMin: "3,5",
     gainMinPct: "2,3,4",
@@ -313,18 +346,114 @@ export default function BacktestWorkbench() {
     setParams((current) => ({ ...current, [key]: value }));
   };
 
-  const fetchTdxStatus = async () => {
+  const readApi = useCallback(async <T,>(path: string, options?: RequestInit): Promise<T> => {
+    const response = await fetch(`${DATA_API}${path}`, options);
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.detail ?? "本地保存服务请求失败");
+    return payload as T;
+  }, []);
+
+  const refreshPresets = useCallback(async () => {
+    const payload = await readApi<{ items: LocalPreset[] }>("/presets", { cache: "no-store" });
+    setPresets(payload.items);
+  }, [readApi]);
+
+  const refreshHistory = useCallback(async () => {
+    const payload = await readApi<{ items: HistoryItem[] }>("/history?limit=200", { cache: "no-store" });
+    setHistoryItems(payload.items);
+  }, [readApi]);
+
+  const saveCurrentPreset = async () => {
+    try {
+      setStorageBusy(true);
+      setError("");
+      setNotice("");
+      const name = presetName.trim();
+      if (!name) throw new Error("请先填写预设名称");
+      await readApi<LocalPreset>("/presets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, params }),
+      });
+      await refreshPresets();
+      setPresetName("");
+      setNotice(`参数预设“${name}”已保存到本地文件`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "保存参数预设失败");
+    } finally {
+      setStorageBusy(false);
+    }
+  };
+
+  const removePreset = async (preset: LocalPreset) => {
+    try {
+      setStorageBusy(true);
+      setError("");
+      await readApi<{ deleted: boolean }>(`/presets/${preset.id}`, { method: "DELETE" });
+      await refreshPresets();
+      setNotice(`已删除参数预设“${preset.name}”`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "删除参数预设失败");
+    } finally {
+      setStorageBusy(false);
+    }
+  };
+
+  const applyPreset = (preset: LocalPreset) => {
+    setParams(preset.params);
+    setManualResult(null);
+    setAutoResults([]);
+    setNotice(`已载入参数预设“${preset.name}”`);
+  };
+
+  const persistHistory = async ({
+    mode,
+    result,
+    resultPayload,
+    summary,
+  }: {
+    mode: "manual" | "optimization";
+    result: BacktestResult;
+    resultPayload: HistoryDetail["result"];
+    summary?: HistoryItem["summary"];
+  }) => {
+    const startDate = dataSource === "tdx" ? realStartDate : dataSummary.first;
+    const endDate = dataSource === "tdx" ? realEndDate : dataSummary.last;
+    await readApi<HistoryDetail>("/history", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode,
+        source: dataSource,
+        startDate,
+        endDate,
+        params: result.params,
+        metrics: result.metrics,
+        result: resultPayload,
+        summary: { dataName, ...summary },
+      }),
+    });
+    await refreshHistory();
+  };
+
+  const fetchTdxStatus = useCallback(async () => {
     const response = await fetch(`${DATA_API}/tdx/status`, { cache: "no-store" });
     if (!response.ok) throw new Error("本地TDX数据服务没有响应");
     const status = await response.json() as TdxStatus;
     setTdxStatus(status);
     if (status.maxDate) setRealEndDate((current) => current === "2026-07-16" ? status.maxDate! : current);
     return status;
-  };
+  }, []);
 
   useEffect(() => {
-    fetchTdxStatus().catch(() => setTdxStatus(null));
-  }, []);
+    const timeout = window.setTimeout(() => {
+      void fetchTdxStatus().catch(() => setTdxStatus(null));
+      void Promise.all([refreshPresets(), refreshHistory()]).catch(() => {
+        setError("本地保存服务暂不可用，请确认后端已启动");
+      });
+    }, 0);
+    return () => window.clearTimeout(timeout);
+  }, [fetchTdxStatus, refreshHistory, refreshPresets]);
 
   const handleFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -358,10 +487,18 @@ export default function BacktestWorkbench() {
   const runManual = async () => {
     try {
       setError("");
+      setNotice("");
       const validation = validateParams(params);
       if (validation.length) throw new Error(validation.join("；"));
       setRunning(true);
-      setManualResult(dataSource === "tdx" ? await requestRealBacktest(params) : runBacktest(rows, params));
+      const result = dataSource === "tdx" ? await requestRealBacktest(params) : runBacktest(rows, params);
+      setManualResult(result);
+      try {
+        await persistHistory({ mode: "manual", result, resultPayload: result });
+        setNotice("本次回测已自动保存到本地历史记录");
+      } catch (saveReason) {
+        setError(`回测已完成，但历史保存失败：${saveReason instanceof Error ? saveReason.message : "未知错误"}`);
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "回测运行失败");
     } finally {
@@ -411,6 +548,7 @@ export default function BacktestWorkbench() {
       return;
     }
     setError("");
+    setNotice("");
     setRunning(true);
     setProgress(0);
     setAutoResults([]);
@@ -442,7 +580,21 @@ export default function BacktestWorkbench() {
         }
       }
       results.sort((a, b) => metricValue(b, metric) - metricValue(a, metric));
-      setAutoResults(results.slice(0, 50));
+      const topResults = results.slice(0, 50);
+      setAutoResults(topResults);
+      if (topResults.length) {
+        try {
+          await persistHistory({
+            mode: "optimization",
+            result: topResults[0],
+            resultPayload: { results: topResults, metric, combinationCount: grid.length },
+            summary: { metric, combinationCount: grid.length, completedCount: results.length },
+          });
+          setNotice(`本次遍历已保存：完成 ${results.length} 组，保留前 ${topResults.length} 名`);
+        } catch (saveReason) {
+          setError(`遍历已完成，但历史保存失败：${saveReason instanceof Error ? saveReason.message : "未知错误"}`);
+        }
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "参数遍历失败");
     } finally {
@@ -465,6 +617,51 @@ export default function BacktestWorkbench() {
       }
     } else {
       setManualResult(result);
+    }
+  };
+
+  const viewHistory = async (item: HistoryItem) => {
+    try {
+      setStorageBusy(true);
+      setError("");
+      const detail = await readApi<HistoryDetail>(`/history/${item.id}`, { cache: "no-store" });
+      setParams(detail.params);
+      if (detail.source === "tdx") {
+        setDataSource("tdx");
+        setDataName("TDX沪深京真实日线");
+        if (detail.startDate) setRealStartDate(detail.startDate);
+        if (detail.endDate) setRealEndDate(detail.endDate);
+      }
+      if (detail.mode === "manual") {
+        setManualResult(detail.result as BacktestResult);
+        setTab("manual");
+      } else {
+        const optimization = detail.result as Exclude<HistoryDetail["result"], BacktestResult>;
+        setAutoResults(optimization.results ?? []);
+        setMetric(optimization.metric ?? "calmar");
+        setTab("auto");
+      }
+      setNotice(`已打开 ${new Date(detail.createdAt).toLocaleString("zh-CN")} 的历史记录`);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "读取历史记录失败");
+    } finally {
+      setStorageBusy(false);
+    }
+  };
+
+  const removeHistory = async (item: HistoryItem) => {
+    if (!window.confirm("确定删除这条本地回测记录吗？")) return;
+    try {
+      setStorageBusy(true);
+      setError("");
+      await readApi<{ deleted: boolean }>(`/history/${item.id}`, { method: "DELETE" });
+      await refreshHistory();
+      setNotice("本地回测记录已删除");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "删除历史记录失败");
+    } finally {
+      setStorageBusy(false);
     }
   };
 
@@ -568,6 +765,35 @@ export default function BacktestWorkbench() {
             <NumberControl label="初始资金" value={params.initialCapital} onChange={(value) => update("initialCapital", value)} step={100000} suffix="元" />
             <p className="rule-note">T日收盘产生信号，T+1日开盘买入；持有1日表示再下一个交易日开盘卖出。</p>
           </section>
+
+          <section className="side-section persistence-section">
+            <div className="side-title"><span>05</span><h2>本地参数预设</h2></div>
+            <div className="preset-save-row">
+              <input
+                value={presetName}
+                maxLength={80}
+                placeholder="输入预设名称"
+                onChange={(event) => setPresetName(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void saveCurrentPreset();
+                }}
+              />
+              <button type="button" disabled={storageBusy} onClick={saveCurrentPreset}>保存</button>
+            </div>
+            <p className="storage-note">保存左侧全部指标和成交参数；同名预设会更新。数据写入本机 data/app_state.sqlite3。</p>
+            <div className="preset-list">
+              {presets.map((preset) => (
+                <div className="preset-item" key={preset.id}>
+                  <button className="preset-load" type="button" onClick={() => applyPreset(preset)}>
+                    <strong>{preset.name}</strong>
+                    <span>{new Date(preset.updatedAt).toLocaleString("zh-CN")}</span>
+                  </button>
+                  <button className="preset-delete" type="button" disabled={storageBusy} onClick={() => removePreset(preset)} aria-label={`删除${preset.name}`}>×</button>
+                </div>
+              ))}
+              {!presets.length && <div className="preset-empty">还没有保存参数预设</div>}
+            </div>
+          </section>
         </aside>
 
         <section className="content">
@@ -583,9 +809,11 @@ export default function BacktestWorkbench() {
           <nav className="tabs" aria-label="回测模式">
             <button className={tab === "manual" ? "active" : ""} type="button" onClick={() => setTab("manual")}>手动回测</button>
             <button className={tab === "auto" ? "active" : ""} type="button" onClick={() => setTab("auto")}>自动遍历 <span>{combinationCount}</span></button>
+            <button className={tab === "history" ? "active" : ""} type="button" onClick={() => setTab("history")}>历史记录 <span>{historyItems.length}</span></button>
           </nav>
 
           {error && <div className="error-banner">{error}</div>}
+          {notice && <div className="success-banner">{notice}</div>}
 
           {tab === "manual" && (
             <>
@@ -657,6 +885,54 @@ export default function BacktestWorkbench() {
 
               {!running && !autoResults.length && <section className="empty-state panel"><span>AUTO SEARCH</span><h2>设置候选值，遍历所有有效组合</h2><p>第一阶段最多运行5000组；结果可按Calmar、收益、Sharpe或胜率排序。</p></section>}
             </div>
+          )}
+
+          {tab === "history" && (
+            <section className="panel history-panel">
+              <div className="panel-heading">
+                <div><span className="eyebrow">LOCAL HISTORY</span><h2>本地回测历史</h2></div>
+                <div className="history-heading-actions">
+                  <span>保存在 data/app_state.sqlite3，不使用浏览器缓存</span>
+                  <button type="button" disabled={storageBusy} onClick={() => void refreshHistory()}>刷新</button>
+                </div>
+              </div>
+              {historyItems.length > 0 ? (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr><th>时间</th><th>模式</th><th>数据</th><th>区间</th><th>总收益</th><th>最大回撤</th><th>Calmar</th><th>交易数</th><th>说明</th><th /></tr>
+                    </thead>
+                    <tbody>
+                      {historyItems.map((item) => (
+                        <tr key={item.id}>
+                          <td>{new Date(item.createdAt).toLocaleString("zh-CN")}</td>
+                          <td>{item.mode === "manual" ? "手动回测" : "自动遍历"}</td>
+                          <td>{item.source === "tdx" ? "TDX" : item.source === "csv" ? "CSV" : "演示"}</td>
+                          <td>{item.startDate ?? "—"}～{item.endDate ?? "—"}</td>
+                          <td className={classFor(item.metrics.totalReturnPct)}>{item.metrics.totalReturnPct.toFixed(2)}%</td>
+                          <td className="metric-bad">{item.metrics.maxDrawdownPct.toFixed(2)}%</td>
+                          <td>{item.metrics.calmar.toFixed(2)}</td>
+                          <td>{item.metrics.tradeCount}</td>
+                          <td>{item.mode === "optimization" ? `${item.summary.completedCount ?? 0}/${item.summary.combinationCount ?? 0}组` : item.summary.dataName ?? "—"}</td>
+                          <td>
+                            <div className="history-actions">
+                              <button type="button" disabled={storageBusy} onClick={() => viewHistory(item)}>查看</button>
+                              <button type="button" onClick={() => { setParams(item.params); setNotice("已恢复历史参数，可重新运行"); }}>恢复参数</button>
+                              <button className="danger" type="button" disabled={storageBusy} onClick={() => removeHistory(item)}>删除</button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="history-empty">
+                  <strong>还没有回测历史</strong>
+                  <span>运行手动回测或自动遍历后会自动保存到本地。</span>
+                </div>
+              )}
+            </section>
           )}
         </section>
       </div>

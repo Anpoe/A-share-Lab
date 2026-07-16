@@ -1,6 +1,7 @@
 # Local market data and generated databases
 /hsjday.zip
 /data/tdx/
+/data/app_state.sqlite3*
 *.duckdb
 *.duckdb.wal
 
