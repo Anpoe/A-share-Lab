@@ -300,12 +300,12 @@ def backfill_optimization_contexts(path: Path = DEFAULT_STORE_PATH) -> int:
             parameter_sets = [item.get("params", {}) for item in requests if isinstance(item, dict)]
             if not parameter_sets:
                 continue
-            sweep: dict[str, list[int | float]] = {}
+            sweep: dict[str, list[int | float | bool]] = {}
             for key in parameter_sets[0]:
-                values: list[int | float] = []
+                values: list[int | float | bool] = []
                 for params in parameter_sets:
                     value = params.get(key)
-                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    if not isinstance(value, (bool, int, float)):
                         continue
                     if value not in values:
                         values.append(value)

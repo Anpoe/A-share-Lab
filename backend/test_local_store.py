@@ -158,8 +158,8 @@ class LocalStoreTests(unittest.TestCase):
     def test_old_job_and_history_context_are_backfilled(self):
         job = create_optimization_job(
             [
-                {"params": {"priceMin": 3, "holdingDays": 1}},
-                {"params": {"priceMin": 5, "holdingDays": 3}},
+                {"params": {"priceMin": 3, "holdingDays": 1, "volumeEnabled": False}},
+                {"params": {"priceMin": 5, "holdingDays": 3, "volumeEnabled": True}},
             ],
             "calmar",
             self.path,
@@ -181,6 +181,7 @@ class LocalStoreTests(unittest.TestCase):
         restored_job = get_optimization_job(job["id"], path=self.path)
         restored_history = get_history(history["id"], self.path)
         self.assertEqual(restored_job["context"]["sweep"]["priceMin"], [3, 5])
+        self.assertEqual(restored_job["context"]["sweep"]["volumeEnabled"], [False, True])
         self.assertEqual(restored_history["result"]["context"]["sweep"]["holdingDays"], [1, 3])
 
 

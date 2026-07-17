@@ -9,6 +9,7 @@ import {
   OptimizationMetric,
   StrategyParams,
   SweepDefinition,
+  booleanList,
   createParameterGrid,
   generateDemoData,
   metricValue,
@@ -22,7 +23,7 @@ import {
 type Tab = "manual" | "auto" | "history";
 type DataSource = "demo" | "csv" | "tdx";
 type SweepKey = keyof SweepDefinition;
-type SweepTextKey = Exclude<SweepKey, "priceMax">;
+type SweepTextKey = keyof StrategyParams;
 type SweepTextState = Record<SweepTextKey, string>;
 
 type OptimizationContext = {
@@ -104,14 +105,16 @@ const money = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
 const number2 = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 const SWEEP_KEYS: SweepKey[] = [
-  "priceMin", "priceMax", "gainMinPct", "gainMaxPct", "volumeWindow",
-  "volumeRatio", "efficiencyLookback", "holdingDays", "maxDailyEntries", "maxPositions",
+  "priceMin", "priceMax", "gainMinPct", "gainMaxPct",
+  "marketCapEnabled", "marketCapMinYi", "marketCapMaxYi", "excludeLimitUp", "excludeSt",
+  "volumeEnabled", "volumeWindow", "volumeRatio", "efficiencyEnabled", "efficiencyLookback",
+  "emaEnabled", "emaShort", "emaMedium", "emaLong",
+  "bottomEnabled", "bottomLookback", "bottomDrawdownPct", "bottomConfirmDays",
+  "maxDailyEntries", "maxPositions", "holdingDays", "initialCapital",
+  "commissionRate", "minimumCommission", "stampDutyRate", "slippageBps",
 ];
 
-const SWEEP_TEXT_KEYS: SweepTextKey[] = [
-  "priceMin", "gainMinPct", "gainMaxPct", "volumeWindow", "volumeRatio",
-  "efficiencyLookback", "holdingDays", "maxDailyEntries", "maxPositions",
-];
+const SWEEP_TEXT_KEYS: SweepTextKey[] = [...SWEEP_KEYS];
 
 const PARAMETER_LABELS: Record<keyof StrategyParams, string> = {
   priceMin: "最低价格",
@@ -190,11 +193,15 @@ function sweepKeys(sweep?: SweepDefinition): SweepKey[] {
     .map(([key]) => key as SweepKey);
 }
 
+function sweepValuesText(values: Array<number | boolean>): string {
+  return values.map((value) => typeof value === "boolean" ? (value ? "1" : "0") : String(value)).join(",");
+}
+
 function inferSweepFromResults(results: BacktestResult[]): SweepDefinition {
   const inferred: SweepDefinition = {};
   for (const key of SWEEP_KEYS) {
-    const values = [...new Set(results.map((result) => Number(result.params[key])).filter(Number.isFinite))];
-    if (values.length > 1) inferred[key] = values;
+    const values = [...new Set(results.map((result) => result.params[key]))];
+    if (values.length > 1) (inferred as Record<SweepKey, Array<number | boolean>>)[key] = values;
   }
   return inferred;
 }
@@ -469,14 +476,35 @@ export default function BacktestWorkbench() {
   const [storageBusy, setStorageBusy] = useState(false);
   const [sweepText, setSweepText] = useState<SweepTextState>({
     priceMin: "3,5",
+    priceMax: "100",
     gainMinPct: "2,3,4",
     gainMaxPct: "10,15",
+    marketCapEnabled: "0",
+    marketCapMinYi: "20",
+    marketCapMaxYi: "5000",
+    excludeLimitUp: "1",
+    excludeSt: "1",
+    volumeEnabled: "1",
     volumeWindow: "5,10",
     volumeRatio: "0.55,0.67,0.8",
+    efficiencyEnabled: "0",
     efficiencyLookback: "5,10,15,20",
+    emaEnabled: "0",
+    emaShort: "20",
+    emaMedium: "50",
+    emaLong: "100",
+    bottomEnabled: "0",
+    bottomLookback: "60",
+    bottomDrawdownPct: "20",
+    bottomConfirmDays: "3",
     holdingDays: "1,2,3",
     maxDailyEntries: "3,5",
     maxPositions: "8,10",
+    initialCapital: "1000000",
+    commissionRate: "0.00025",
+    minimumCommission: "5",
+    stampDutyRate: "0.0005",
+    slippageBps: "10",
   });
 
   const dataSummary = useMemo(() => {
@@ -491,17 +519,36 @@ export default function BacktestWorkbench() {
 
   const sweep = useMemo<SweepDefinition>(() => ({
     priceMin: numberList(sweepText.priceMin),
+    priceMax: numberList(sweepText.priceMax),
     gainMinPct: numberList(sweepText.gainMinPct),
     gainMaxPct: numberList(sweepText.gainMaxPct),
-    ...(params.volumeEnabled ? {
-      volumeWindow: numberList(sweepText.volumeWindow, true),
-      volumeRatio: numberList(sweepText.volumeRatio),
-    } : {}),
-    ...(params.efficiencyEnabled ? { efficiencyLookback: numberList(sweepText.efficiencyLookback, true) } : {}),
+    marketCapEnabled: booleanList(sweepText.marketCapEnabled),
+    marketCapMinYi: numberList(sweepText.marketCapMinYi),
+    marketCapMaxYi: numberList(sweepText.marketCapMaxYi),
+    excludeLimitUp: booleanList(sweepText.excludeLimitUp),
+    excludeSt: booleanList(sweepText.excludeSt),
+    volumeEnabled: booleanList(sweepText.volumeEnabled),
+    volumeWindow: numberList(sweepText.volumeWindow, true),
+    volumeRatio: numberList(sweepText.volumeRatio),
+    efficiencyEnabled: booleanList(sweepText.efficiencyEnabled),
+    efficiencyLookback: numberList(sweepText.efficiencyLookback, true),
+    emaEnabled: booleanList(sweepText.emaEnabled),
+    emaShort: numberList(sweepText.emaShort, true),
+    emaMedium: numberList(sweepText.emaMedium, true),
+    emaLong: numberList(sweepText.emaLong, true),
+    bottomEnabled: booleanList(sweepText.bottomEnabled),
+    bottomLookback: numberList(sweepText.bottomLookback, true),
+    bottomDrawdownPct: numberList(sweepText.bottomDrawdownPct),
+    bottomConfirmDays: numberList(sweepText.bottomConfirmDays, true),
     holdingDays: numberList(sweepText.holdingDays, true),
     maxDailyEntries: numberList(sweepText.maxDailyEntries, true),
     maxPositions: numberList(sweepText.maxPositions, true),
-  }), [params.efficiencyEnabled, params.volumeEnabled, sweepText]);
+    initialCapital: numberList(sweepText.initialCapital),
+    commissionRate: numberList(sweepText.commissionRate),
+    minimumCommission: numberList(sweepText.minimumCommission),
+    stampDutyRate: numberList(sweepText.stampDutyRate),
+    slippageBps: numberList(sweepText.slippageBps),
+  }), [sweepText]);
 
   const combinationCount = useMemo(() => createParameterGrid(params, sweep).length, [params, sweep]);
   const resultParameterKeys = useMemo<SweepKey[]>(() => {
@@ -515,6 +562,9 @@ export default function BacktestWorkbench() {
   const update = <K extends keyof StrategyParams>(key: K, value: StrategyParams[K]) => {
     setParams((current) => ({ ...current, [key]: value }));
   };
+  const updateSweepText = (key: SweepTextKey, value: string) => {
+    setSweepText((current) => ({ ...current, [key]: value }));
+  };
 
   const restoreSweepDefinition = useCallback((restored?: SweepDefinition, baseParams?: StrategyParams) => {
     if (!restored) return;
@@ -522,8 +572,11 @@ export default function BacktestWorkbench() {
       const next = { ...current };
       for (const key of SWEEP_TEXT_KEYS) {
         const values = restored[key];
-        if (values?.length) next[key] = values.join(",");
-        else if (baseParams && typeof baseParams[key] === "number") next[key] = String(baseParams[key]);
+        if (values?.length) next[key] = sweepValuesText(values as Array<number | boolean>);
+        else if (baseParams) {
+          const value = baseParams[key];
+          next[key] = typeof value === "boolean" ? (value ? "1" : "0") : String(value);
+        }
       }
       return next;
     });
@@ -1172,17 +1225,45 @@ export default function BacktestWorkbench() {
                   <div><span className="eyebrow">PARAMETER GRID</span><h2>候选参数空间</h2></div>
                   <div className="combo-badge"><strong>{combinationCount}</strong><span>有效组合</span></div>
                 </div>
-                <p className="panel-description">用逗号分隔候选值。未列出的参数保持左侧当前值；无效组合会自动跳过。</p>
+                <p className="panel-description">全部策略参数始终显示，并与左侧开关独立。用逗号分隔候选值；开关使用 1（开启）和 0（关闭）。关闭某筛选的组合不会重复展开其内部周期和阈值。</p>
                 <div className="sweep-grid">
-                  <SweepField label="最低价格" value={sweepText.priceMin} onChange={(value) => setSweepText((current) => ({ ...current, priceMin: value }))} hint="例：3, 5, 8" />
-                  <SweepField label="最低涨幅 %" value={sweepText.gainMinPct} onChange={(value) => setSweepText((current) => ({ ...current, gainMinPct: value }))} hint="例：2, 3, 4" />
-                  <SweepField label="最高涨幅 %" value={sweepText.gainMaxPct} onChange={(value) => setSweepText((current) => ({ ...current, gainMaxPct: value }))} hint="例：10, 15" />
-                  <SweepField label="成交量均线" value={sweepText.volumeWindow} onChange={(value) => setSweepText((current) => ({ ...current, volumeWindow: value }))} hint="整数：5, 10" />
-                  <SweepField label="缩量系数" value={sweepText.volumeRatio} onChange={(value) => setSweepText((current) => ({ ...current, volumeRatio: value }))} hint="例：0.55, 0.67, 0.8" />
-                  {params.efficiencyEnabled && <SweepField label="效率回看日数" value={sweepText.efficiencyLookback} onChange={(value) => setSweepText((current) => ({ ...current, efficiencyLookback: value }))} hint="整数：5, 10, 15, 20, 30" />}
-                  <SweepField label="持有交易日" value={sweepText.holdingDays} onChange={(value) => setSweepText((current) => ({ ...current, holdingDays: value }))} hint="整数：1, 2, 3" />
-                  <SweepField label="每日入选数" value={sweepText.maxDailyEntries} onChange={(value) => setSweepText((current) => ({ ...current, maxDailyEntries: value }))} hint="整数：3, 5" />
-                  <SweepField label="最大持仓数" value={sweepText.maxPositions} onChange={(value) => setSweepText((current) => ({ ...current, maxPositions: value }))} hint="整数：8, 10" />
+                  <h3 className="sweep-group-title">价格、涨幅与基础排除</h3>
+                  <SweepField label="最低价格" value={sweepText.priceMin} onChange={(value) => updateSweepText("priceMin", value)} hint="例：3, 5, 8" />
+                  <SweepField label="最高价格" value={sweepText.priceMax} onChange={(value) => updateSweepText("priceMax", value)} hint="例：50, 100" />
+                  <SweepField label="最低涨幅 %" value={sweepText.gainMinPct} onChange={(value) => updateSweepText("gainMinPct", value)} hint="例：2, 3, 4" />
+                  <SweepField label="最高涨幅 %" value={sweepText.gainMaxPct} onChange={(value) => updateSweepText("gainMaxPct", value)} hint="例：10, 15" />
+                  <SweepField label="排除涨停" value={sweepText.excludeLimitUp} onChange={(value) => updateSweepText("excludeLimitUp", value)} hint="开关：1=开启，0=关闭" />
+                  <SweepField label="排除 ST / *ST" value={sweepText.excludeSt} onChange={(value) => updateSweepText("excludeSt", value)} hint="开关：1=开启，0=关闭；TDX无历史ST" />
+
+                  <h3 className="sweep-group-title">市值、成交量与效率</h3>
+                  <SweepField label="历史市值筛选" value={sweepText.marketCapEnabled} onChange={(value) => updateSweepText("marketCapEnabled", value)} hint="开关：1=开启，0=关闭；TDX暂不支持开启" />
+                  <SweepField label="最低市值（亿元）" value={sweepText.marketCapMinYi} onChange={(value) => updateSweepText("marketCapMinYi", value)} hint="例：20, 50" />
+                  <SweepField label="最高市值（亿元）" value={sweepText.marketCapMaxYi} onChange={(value) => updateSweepText("marketCapMaxYi", value)} hint="例：1000, 5000" />
+                  <SweepField label="缩量筛选" value={sweepText.volumeEnabled} onChange={(value) => updateSweepText("volumeEnabled", value)} hint="开关：1=开启，0=关闭" />
+                  <SweepField label="成交量均线" value={sweepText.volumeWindow} onChange={(value) => updateSweepText("volumeWindow", value)} hint="整数：5, 10, 20" />
+                  <SweepField label="缩量系数" value={sweepText.volumeRatio} onChange={(value) => updateSweepText("volumeRatio", value)} hint="例：0.55, 0.67, 0.8" />
+                  <SweepField label="效率局部最大" value={sweepText.efficiencyEnabled} onChange={(value) => updateSweepText("efficiencyEnabled", value)} hint="开关：1=开启，0=关闭" />
+                  <SweepField label="效率回看日数" value={sweepText.efficiencyLookback} onChange={(value) => updateSweepText("efficiencyLookback", value)} hint="整数：5, 10, 15, 20, 30" />
+
+                  <h3 className="sweep-group-title">EMA 趋势与底部反转</h3>
+                  <SweepField label="EMA 多头趋势" value={sweepText.emaEnabled} onChange={(value) => updateSweepText("emaEnabled", value)} hint="开关：1=开启，0=关闭" />
+                  <SweepField label="短期 EMA" value={sweepText.emaShort} onChange={(value) => updateSweepText("emaShort", value)} hint="例：10, 20" />
+                  <SweepField label="中期 EMA" value={sweepText.emaMedium} onChange={(value) => updateSweepText("emaMedium", value)} hint="例：50, 60" />
+                  <SweepField label="长期 EMA" value={sweepText.emaLong} onChange={(value) => updateSweepText("emaLong", value)} hint="例：100, 120" />
+                  <SweepField label="反转过滤" value={sweepText.bottomEnabled} onChange={(value) => updateSweepText("bottomEnabled", value)} hint="开关：1=开启，0=关闭" />
+                  <SweepField label="回撤观察日数" value={sweepText.bottomLookback} onChange={(value) => updateSweepText("bottomLookback", value)} hint="整数：20, 60, 120" />
+                  <SweepField label="最小回撤 %" value={sweepText.bottomDrawdownPct} onChange={(value) => updateSweepText("bottomDrawdownPct", value)} hint="例：15, 20, 30" />
+                  <SweepField label="确认突破日数" value={sweepText.bottomConfirmDays} onChange={(value) => updateSweepText("bottomConfirmDays", value)} hint="整数：2, 3, 5" />
+
+                  <h3 className="sweep-group-title">持仓、资金与交易成本</h3>
+                  <SweepField label="持有交易日" value={sweepText.holdingDays} onChange={(value) => updateSweepText("holdingDays", value)} hint="整数：1, 2, 3" />
+                  <SweepField label="每日入选数" value={sweepText.maxDailyEntries} onChange={(value) => updateSweepText("maxDailyEntries", value)} hint="整数：3, 5" />
+                  <SweepField label="最大持仓数" value={sweepText.maxPositions} onChange={(value) => updateSweepText("maxPositions", value)} hint="整数：8, 10" />
+                  <SweepField label="初始资金" value={sweepText.initialCapital} onChange={(value) => updateSweepText("initialCapital", value)} hint="例：500000, 1000000" />
+                  <SweepField label="佣金率" value={sweepText.commissionRate} onChange={(value) => updateSweepText("commissionRate", value)} hint="小数：0.00025" />
+                  <SweepField label="最低佣金" value={sweepText.minimumCommission} onChange={(value) => updateSweepText("minimumCommission", value)} hint="例：5" />
+                  <SweepField label="印花税率" value={sweepText.stampDutyRate} onChange={(value) => updateSweepText("stampDutyRate", value)} hint="小数：0.0005" />
+                  <SweepField label="滑点（bp）" value={sweepText.slippageBps} onChange={(value) => updateSweepText("slippageBps", value)} hint="例：5, 10, 20" />
                 </div>
                 <div className="optimizer-footer">
                   <label className="metric-select"><span>排序目标</span><select value={metric} onChange={(event) => setMetric(event.target.value as OptimizationMetric)}>

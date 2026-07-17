@@ -610,18 +610,53 @@ export function numberList(value: string, integer = false): number[] {
   return [...new Set(value.split(/[，,\s]+/).map(Number).filter(Number.isFinite).map((item) => integer ? Math.round(item) : item))];
 }
 
+export function booleanList(value: string): boolean[] {
+  const truthy = new Set(["开", "开启", "启用", "是", "true", "1", "on"]);
+  const falsy = new Set(["关", "关闭", "停用", "否", "false", "0", "off"]);
+  const parsed = value.split(/[，,\s]+/).map((item) => item.trim().toLowerCase()).flatMap((item) => {
+    if (truthy.has(item)) return [true];
+    if (falsy.has(item)) return [false];
+    return [];
+  });
+  return [...new Set(parsed)];
+}
+
 export type OptimizationMetric = "calmar" | "annualizedReturnPct" | "totalReturnPct" | "sharpe" | "winRatePct";
 
-export type SweepDefinition = Partial<Record<
-  "priceMin" | "priceMax" | "gainMinPct" | "gainMaxPct" | "volumeWindow" | "volumeRatio" | "efficiencyLookback" | "holdingDays" | "maxDailyEntries" | "maxPositions",
-  number[]
->>;
+export type SweepDefinition = {
+  [Key in keyof StrategyParams]?: StrategyParams[Key][];
+};
+
+const SWEEP_DEPENDENCIES: Partial<Record<keyof StrategyParams, keyof StrategyParams>> = {
+  marketCapMinYi: "marketCapEnabled",
+  marketCapMaxYi: "marketCapEnabled",
+  volumeWindow: "volumeEnabled",
+  volumeRatio: "volumeEnabled",
+  efficiencyLookback: "efficiencyEnabled",
+  emaShort: "emaEnabled",
+  emaMedium: "emaEnabled",
+  emaLong: "emaEnabled",
+  bottomLookback: "bottomEnabled",
+  bottomDrawdownPct: "bottomEnabled",
+  bottomConfirmDays: "bottomEnabled",
+};
 
 export function createParameterGrid(base: StrategyParams, sweep: SweepDefinition): StrategyParams[] {
-  const entries = Object.entries(sweep).filter(([, values]) => values && values.length) as Array<[keyof SweepDefinition, number[]]>;
+  const rawEntries = Object.entries(sweep).filter(([, values]) => values && values.length) as Array<[
+    keyof StrategyParams,
+    Array<StrategyParams[keyof StrategyParams]>
+  ]>;
+  const entries = [
+    ...rawEntries.filter(([key]) => !SWEEP_DEPENDENCIES[key]),
+    ...rawEntries.filter(([key]) => SWEEP_DEPENDENCIES[key]),
+  ];
   let combinations: StrategyParams[] = [normalizeStrategyParams(base)];
   for (const [key, values] of entries) {
-    combinations = combinations.flatMap((combination) => values.map((value) => ({ ...combination, [key]: value })));
+    combinations = combinations.flatMap((combination) => {
+      const dependency = SWEEP_DEPENDENCIES[key];
+      if (dependency && combination[dependency] === false) return [combination];
+      return values.map((value) => ({ ...combination, [key]: value } as StrategyParams));
+    });
   }
   return combinations.filter((params) => validateParams(params).length === 0);
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_PARAMS, createParameterGrid, generateDemoData, parseMarketCsv, runBacktest } from "../lib/backtest.ts";
+import { DEFAULT_PARAMS, booleanList, createParameterGrid, generateDemoData, parseMarketCsv, runBacktest } from "../lib/backtest.ts";
 import type { MarketRow } from "../lib/backtest.ts";
 
 function bottomScenario(priorHigh = 20, priorCloseSpike = false): MarketRow[] {
@@ -85,6 +85,19 @@ test("parameter grid returns the cartesian product", () => {
     volumeRatio: [0.6, 0.8],
   });
   assert.equal(grid.length, 12);
+});
+
+test("boolean candidates are parsed and disabled filters do not duplicate internal values", () => {
+  assert.deepEqual(booleanList("1, 0"), [true, false]);
+  assert.deepEqual(booleanList("开, 关"), [true, false]);
+  const grid = createParameterGrid(DEFAULT_PARAMS, {
+    volumeWindow: [5, 10],
+    volumeRatio: [0.55, 0.67],
+    volumeEnabled: [false, true],
+  });
+  assert.equal(grid.length, 5);
+  assert.equal(grid.filter((params) => !params.volumeEnabled).length, 1);
+  assert.equal(grid.filter((params) => params.volumeEnabled).length, 4);
 });
 
 test("reversal filter uses only prior bars and accepts a confirmed rebound", () => {
