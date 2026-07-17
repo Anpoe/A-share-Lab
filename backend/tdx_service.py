@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import os
 import re
@@ -9,7 +10,9 @@ import threading
 import time
 import zipfile
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -18,14 +21,25 @@ import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from local_store import (
+    attach_history_to_optimization_job,
+    backfill_optimization_contexts,
+    claim_next_optimization_job,
+    create_optimization_job,
     delete_history,
     delete_preset,
+    finish_optimization_job,
+    get_active_optimization_job,
     get_history,
+    get_optimization_job,
     list_history,
     list_presets,
+    optimization_cancel_requested,
+    record_optimization_result,
+    recover_optimization_jobs,
+    request_optimization_cancel,
     save_history,
     save_preset,
 )
@@ -39,6 +53,9 @@ TEMP_DB_PATH = DATA_DIR / "market.importing.duckdb"
 EMA_PERIODS = (10, 20, 50, 60, 100, 120)
 VOLUME_PERIODS = (5, 10, 20)
 EFFICIENCY_PERIODS = (5, 10, 15, 20, 30)
+BOTTOM_LOOKBACK_PERIODS = (20, 60, 120)
+BOTTOM_CONFIRM_PERIODS = (2, 3, 5)
+FEATURE_SCHEMA_VERSION = 2
 ENTRY_PATTERN = re.compile(
     r"^(?:(sh)\\lday\\sh((?:600|601|603|605|688|689)\d{3})|(sz)\\lday\\sz((?:000|001|002|003|300|301)\d{3})|(bj)\\lday\\bj((?:43|83|87|92)\d{4}))\.day$",
     re.IGNORECASE,
@@ -72,6 +89,12 @@ class OptimizeRequest(BaseModel):
     jobs: list[BacktestRequest]
 
 
+class OptimizationJobRequest(BaseModel):
+    jobs: list[BacktestRequest]
+    metric: str = "calmar"
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
 class PresetSaveRequest(BaseModel):
     name: str
     params: dict[str, Any]
@@ -88,7 +111,20 @@ class HistorySaveRequest(BaseModel):
     summary: dict[str, Any] | None = None
 
 
-app = FastAPI(title="A股策略实验室本地数据服务", version="0.3.0")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    configure_logging()
+    backfilled = backfill_optimization_contexts()
+    if backfilled:
+        logger.info("已为 %s 个旧优化任务补全候选参数", backfilled)
+    recovered = recover_optimization_jobs()
+    if recovered:
+        logger.warning("服务启动时恢复了 %s 个优化任务", recovered)
+    ensure_optimization_worker()
+    yield
+
+
+app = FastAPI(title="A股策略实验室本地数据服务", version="0.4.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
@@ -104,6 +140,27 @@ import_state: dict[str, Any] = {
     "error": "",
 }
 import_lock = threading.Lock()
+calculation_lock = threading.Lock()
+optimization_worker_lock = threading.Lock()
+optimization_wakeup = threading.Event()
+logger = logging.getLogger("a_share_lab")
+
+
+def configure_logging() -> None:
+    if logger.handlers:
+        return
+    log_dir = ROOT / "data" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(
+        log_dir / "backend.log",
+        maxBytes=5 * 1024 * 1024,
+        backupCount=4,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(threadName)s %(message)s"))
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    logger.propagate = False
 
 
 def date_text(value: int) -> str:
@@ -184,6 +241,10 @@ def parse_entry(entry: zipfile.ZipExtFile, market: str, code: str) -> pd.DataFra
         frame[f"effmax{period}"] = frame["efficiency"].rolling(period).max().shift(1)
     for period in EMA_PERIODS:
         frame[f"ema{period}"] = frame["close"].ewm(span=period, adjust=False).mean()
+    for period in BOTTOM_LOOKBACK_PERIODS:
+        frame[f"prior_high{period}"] = frame["high"].rolling(period).max().shift(1)
+    for period in BOTTOM_CONFIRM_PERIODS:
+        frame[f"prior_close_high{period}"] = frame["close"].rolling(period).max().shift(1)
     rates = limit_rate(market, code, frame["date"].to_numpy())
     gains = frame["gain_pct"].to_numpy()
     frame["limit_up"] = gains >= rates - 0.2
@@ -279,6 +340,7 @@ def import_zip(zip_path: Path) -> dict[str, Any]:
             "min_date": str(summary[2]),
             "max_date": str(summary[3]),
             "elapsed_seconds": f"{time.time() - started:.2f}",
+            "feature_schema_version": str(FEATURE_SCHEMA_VERSION),
         }
         connection.executemany("INSERT INTO metadata VALUES (?, ?)", metadata.items())
         connection.execute("CHECKPOINT")
@@ -306,6 +368,7 @@ def metadata_status() -> dict[str, Any]:
         "zipExists": zip_path.exists(),
         "zipSizeMb": round(zip_path.stat().st_size / 1024 / 1024, 2) if zip_path.exists() else 0,
         "databaseExists": DB_PATH.exists(),
+        "bottomFeaturesReady": False,
         "import": dict(import_state),
         "warnings": [
             "该日线包不包含历史ST名称，TDX模式暂不执行ST过滤。",
@@ -326,12 +389,15 @@ def metadata_status() -> dict[str, Any]:
             "maxDate": date_text(int(values["max_date"])),
             "importedAt": values.get("imported_at", ""),
             "elapsedSeconds": float(values.get("elapsed_seconds", 0)),
+            "bottomFeaturesReady": int(values.get("feature_schema_version", 0)) >= FEATURE_SCHEMA_VERSION,
         }
     finally:
         connection.close()
 
 
-def sql_feature_columns(params: dict[str, Any]) -> tuple[str, str | None, tuple[str, str, str] | None]:
+def sql_feature_columns(
+    params: dict[str, Any],
+) -> tuple[str, str | None, tuple[str, str, str] | None, tuple[str, str] | None]:
     volume_column = None
     if params.get("volumeEnabled"):
         window = int(params.get("volumeWindow", 5))
@@ -350,7 +416,19 @@ def sql_feature_columns(params: dict[str, Any]) -> tuple[str, str | None, tuple[
         if any(period not in EMA_PERIODS for period in periods):
             raise ValueError(f"TDX真实数据模式的EMA周期仅支持：{EMA_PERIODS}")
         ema_columns = tuple(f"ema{period}" for period in periods)
-    return volume_column or "", efficiency_column, ema_columns
+    bottom_columns = None
+    if params.get("bottomEnabled"):
+        lookback = int(params.get("bottomLookback", 60))
+        confirm_days = int(params.get("bottomConfirmDays", 3))
+        drawdown = float(params.get("bottomDrawdownPct", 20))
+        if lookback not in BOTTOM_LOOKBACK_PERIODS:
+            raise ValueError(f"TDX真实数据模式的反转回撤观察期仅支持：{BOTTOM_LOOKBACK_PERIODS}")
+        if confirm_days not in BOTTOM_CONFIRM_PERIODS:
+            raise ValueError(f"TDX真实数据模式的反转确认突破仅支持：{BOTTOM_CONFIRM_PERIODS}")
+        if not 0 < drawdown < 100:
+            raise ValueError("反转过滤的最小回撤必须大于0且小于100%")
+        bottom_columns = (f"prior_high{lookback}", f"prior_close_high{confirm_days}")
+    return volume_column or "", efficiency_column, ema_columns, bottom_columns
 
 
 def fetch_candidates(
@@ -361,7 +439,11 @@ def fetch_candidates(
 ) -> pd.DataFrame:
     if params.get("marketCapEnabled"):
         raise ValueError("当前TDX日线包不包含历史市值，请先关闭市值筛选。")
-    volume_column, efficiency_column, ema_columns = sql_feature_columns(params)
+    volume_column, efficiency_column, ema_columns, bottom_columns = sql_feature_columns(params)
+    if bottom_columns:
+        available_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info('daily')").fetchall()}
+        if any(column not in available_columns for column in bottom_columns):
+            raise ValueError("当前TDX数据库缺少反转过滤特征，请在页面重新导入 hsjday.zip 后再运行。")
     conditions = [
         "d.date BETWEEN ? AND ?",
         "d.close BETWEEN ? AND ?",
@@ -385,6 +467,17 @@ def fetch_candidates(
     if ema_columns:
         short, medium, long = ema_columns
         conditions.extend([f"d.{short} > d.{medium}", f"d.{medium} > d.{long}", f"d.close > d.{short}"])
+    if bottom_columns:
+        prior_high, prior_close_high = bottom_columns
+        conditions.extend(
+            [
+                f"d.{prior_high} IS NOT NULL",
+                f"d.{prior_close_high} IS NOT NULL",
+                f"d.close <= d.{prior_high} * (1 - ? / 100.0)",
+                f"d.close > d.{prior_close_high}",
+            ]
+        )
+        arguments.append(float(params.get("bottomDrawdownPct", 20)))
     limit = int(params.get("maxDailyEntries", 5))
     rank_condition = "TRUE" if limit <= 0 else f"signal_rank <= {limit}"
     holding_days = max(1, int(params.get("holdingDays", 1)))
@@ -632,6 +725,147 @@ def run_backtest(request: BacktestRequest) -> dict[str, Any]:
         connection.close()
 
 
+def run_backtest_with_retries(
+    request: BacktestRequest,
+    max_attempts: int = 3,
+) -> tuple[dict[str, Any] | None, str | None, int, float]:
+    started = time.time()
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with calculation_lock:
+                result = run_backtest(request)
+            return result, None, attempt, time.time() - started
+        except ValueError as exc:
+            return None, str(exc), attempt, time.time() - started
+        except Exception as exc:
+            logger.exception("优化组合第%s次执行失败", attempt)
+            if attempt >= max_attempts:
+                return None, f"{type(exc).__name__}: {exc}", attempt, time.time() - started
+            time.sleep(0.5 * (2 ** (attempt - 1)))
+    return None, "未知的优化执行错误", max_attempts, time.time() - started
+
+
+def persist_optimization_history(job_id: str) -> None:
+    job = get_optimization_job(job_id, include_results=True, include_requests=True)
+    if job.get("historyId") or not job.get("results"):
+        return
+    requests = job.get("requests") or []
+    first_request = requests[0] if requests else {}
+    best = job["results"][0]
+    context = job.get("context") or {}
+    saved = save_history(
+        mode="optimization",
+        source="tdx",
+        start_date=first_request.get("startDate"),
+        end_date=first_request.get("endDate"),
+        params=best["params"],
+        metrics=best["metrics"],
+        result={
+            "results": job["results"],
+            "metric": job["metric"],
+            "combinationCount": job["totalCount"],
+            "jobId": job_id,
+            "status": job["status"],
+            "context": context,
+        },
+        summary={
+            "dataName": "TDX沪深京真实日线",
+            "metric": job["metric"],
+            "combinationCount": job["totalCount"],
+            "completedCount": job["successCount"],
+            "failedCount": job["failedCount"],
+            "jobId": job_id,
+            "status": job["status"],
+            "context": context,
+        },
+    )
+    attach_history_to_optimization_job(job_id, int(saved["id"]))
+
+
+def process_optimization_job(job: dict[str, Any]) -> None:
+    job_id = str(job["id"])
+    requests = job.get("requests") or []
+    completed_indices = set(int(value) for value in job.get("completedIndices", []))
+    logger.info(
+        "开始优化任务 %s：总计%s组，已完成%s组",
+        job_id,
+        len(requests),
+        len(completed_indices),
+    )
+    try:
+        for index, request_data in enumerate(requests):
+            if index in completed_indices:
+                continue
+            if optimization_cancel_requested(job_id):
+                finish_optimization_job(job_id, "cancelled", "用户取消任务")
+                persist_optimization_history(job_id)
+                logger.info("优化任务 %s 已取消", job_id)
+                return
+            request = BacktestRequest.model_validate(request_data)
+            result, error, attempts, elapsed = run_backtest_with_retries(request)
+            record_optimization_result(
+                job_id,
+                index,
+                result=result,
+                error=error,
+                attempts=attempts,
+                elapsed_seconds=elapsed,
+            )
+            if error:
+                logger.error("优化任务 %s 组合 %s 失败：%s", job_id, index, error)
+            elif (index + 1) % 10 == 0 or index + 1 == len(requests):
+                logger.info("优化任务 %s 进度 %s/%s", job_id, index + 1, len(requests))
+
+        final = get_optimization_job(job_id)
+        if final["successCount"] == 0 and final["failedCount"] > 0:
+            finish_optimization_job(job_id, "failed", "全部参数组合均执行失败")
+        else:
+            message = f"{final['failedCount']}组失败" if final["failedCount"] else ""
+            finish_optimization_job(job_id, "completed", message)
+        persist_optimization_history(job_id)
+        logger.info(
+            "优化任务 %s 完成：成功%s组，失败%s组",
+            job_id,
+            final["successCount"],
+            final["failedCount"],
+        )
+    except Exception as exc:
+        logger.exception("优化任务 %s 异常终止", job_id)
+        finish_optimization_job(job_id, "failed", f"{type(exc).__name__}: {exc}")
+        try:
+            persist_optimization_history(job_id)
+        except Exception:
+            logger.exception("优化任务 %s 的部分结果保存失败", job_id)
+
+
+def optimization_worker_loop() -> None:
+    while True:
+        job = claim_next_optimization_job()
+        if job is None:
+            optimization_wakeup.clear()
+            optimization_wakeup.wait(timeout=2.0)
+            continue
+        process_optimization_job(job)
+
+
+optimization_worker: threading.Thread | None = None
+
+
+def ensure_optimization_worker() -> None:
+    global optimization_worker
+    with optimization_worker_lock:
+        if optimization_worker and optimization_worker.is_alive():
+            optimization_wakeup.set()
+            return
+        optimization_worker = threading.Thread(
+            target=optimization_worker_loop,
+            name="optimization-worker",
+            daemon=True,
+        )
+        optimization_worker.start()
+        optimization_wakeup.set()
+
+
 def background_import(path: Path) -> None:
     with import_lock:
         import_state.update(running=True, progress=0.0, message="准备读取数据包", error="")
@@ -709,6 +943,45 @@ def status() -> dict[str, Any]:
     return metadata_status()
 
 
+@app.post("/api/tdx/optimization-jobs")
+def start_optimization_job(request: OptimizationJobRequest) -> dict[str, Any]:
+    try:
+        job = create_optimization_job(
+            [item.model_dump(mode="json") for item in request.jobs],
+            request.metric,
+            context=request.context,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ensure_optimization_worker()
+    logger.info("创建优化任务 %s，共%s组", job["id"], job["totalCount"])
+    return job
+
+
+@app.get("/api/tdx/optimization-jobs/active")
+def active_optimization_job() -> dict[str, Any]:
+    return {"job": get_active_optimization_job()}
+
+
+@app.get("/api/tdx/optimization-jobs/{job_id}")
+def optimization_job_status(job_id: str, includeResults: bool = False) -> dict[str, Any]:
+    try:
+        return get_optimization_job(job_id, include_results=includeResults)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="找不到优化任务") from exc
+
+
+@app.post("/api/tdx/optimization-jobs/{job_id}/cancel")
+def cancel_optimization_job(job_id: str) -> dict[str, Any]:
+    if not request_optimization_cancel(job_id):
+        try:
+            return get_optimization_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="找不到优化任务") from exc
+    optimization_wakeup.set()
+    return get_optimization_job(job_id)
+
+
 @app.post("/api/tdx/import")
 def start_import(request: ImportRequest) -> dict[str, Any]:
     if import_state["running"]:
@@ -723,7 +996,8 @@ def start_import(request: ImportRequest) -> dict[str, Any]:
 @app.post("/api/tdx/backtest")
 def backtest(request: BacktestRequest) -> dict[str, Any]:
     try:
-        return run_backtest(request)
+        with calculation_lock:
+            return run_backtest(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -735,11 +1009,16 @@ def optimize(request: OptimizeRequest) -> dict[str, Any]:
     results = []
     for job in request.jobs:
         job.detailed = False
-        results.append(run_backtest(job))
+        result, error, _, _ = run_backtest_with_retries(job)
+        if error:
+            raise HTTPException(status_code=400, detail=error)
+        assert result is not None
+        results.append(result)
     return {"results": results}
 
 
 def main() -> None:
+    configure_logging()
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["serve", "import", "status"])
     parser.add_argument("--zip", default=str(DEFAULT_ZIP))

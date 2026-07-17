@@ -34,6 +34,10 @@ export type StrategyParams = {
   emaShort: number;
   emaMedium: number;
   emaLong: number;
+  bottomEnabled: boolean;
+  bottomLookback: number;
+  bottomDrawdownPct: number;
+  bottomConfirmDays: number;
   maxDailyEntries: number;
   maxPositions: number;
   holdingDays: number;
@@ -94,6 +98,8 @@ type FeatureRow = MarketRow & {
   emaShortValue: number;
   emaMediumValue: number;
   emaLongValue: number;
+  bottomPriorHigh: number | null;
+  bottomPriorCloseHigh: number | null;
 };
 
 type Position = {
@@ -128,6 +134,10 @@ export const DEFAULT_PARAMS: StrategyParams = {
   emaShort: 20,
   emaMedium: 50,
   emaLong: 100,
+  bottomEnabled: false,
+  bottomLookback: 60,
+  bottomDrawdownPct: 20,
+  bottomConfirmDays: 3,
   maxDailyEntries: 5,
   maxPositions: 10,
   holdingDays: 1,
@@ -137,6 +147,10 @@ export const DEFAULT_PARAMS: StrategyParams = {
   stampDutyRate: 0.0005,
   slippageBps: 10,
 };
+
+export function normalizeStrategyParams(params: Partial<StrategyParams>): StrategyParams {
+  return { ...DEFAULT_PARAMS, ...params };
+}
 
 function normalizeDate(value: string): string {
   const trimmed = value.trim();
@@ -264,6 +278,8 @@ function buildFeatures(rows: MarketRow[], params: StrategyParams): FeatureRow[] 
     let longEma: number | null = null;
     const volumes: number[] = [];
     const efficiencies: number[] = [];
+    const highs: number[] = [];
+    const closes: number[] = [];
     let previousClose: number | null = null;
 
     for (const row of symbolRows) {
@@ -279,6 +295,8 @@ function buildFeatures(rows: MarketRow[], params: StrategyParams): FeatureRow[] 
       shortEma = ema(shortEma, row.close, params.emaShort);
       mediumEma = ema(mediumEma, row.close, params.emaMedium);
       longEma = ema(longEma, row.close, params.emaLong);
+      const bottomHighSlice = highs.slice(-params.bottomLookback);
+      const bottomCloseSlice = closes.slice(-params.bottomConfirmDays);
       result.push({
         ...row,
         gainPct: previousClose == null ? 0 : (row.close / previousClose - 1) * 100,
@@ -288,10 +306,18 @@ function buildFeatures(rows: MarketRow[], params: StrategyParams): FeatureRow[] 
         emaShortValue: shortEma,
         emaMediumValue: mediumEma,
         emaLongValue: longEma,
+        bottomPriorHigh: bottomHighSlice.length === params.bottomLookback
+          ? Math.max(...bottomHighSlice)
+          : null,
+        bottomPriorCloseHigh: bottomCloseSlice.length === params.bottomConfirmDays
+          ? Math.max(...bottomCloseSlice)
+          : null,
       });
       previousClose = row.close;
       volumes.push(row.volume);
       efficiencies.push(efficiency);
+      highs.push(row.high);
+      closes.push(row.close);
     }
   }
   return result.sort((a, b) => a.date.localeCompare(b.date) || a.symbol.localeCompare(b.symbol));
@@ -317,6 +343,11 @@ function isCandidate(row: FeatureRow, params: StrategyParams): boolean {
       && row.close > row.emaShortValue
     )
   ) return false;
+  if (params.bottomEnabled) {
+    if (row.bottomPriorHigh == null || row.bottomPriorCloseHigh == null) return false;
+    const maximumBottomPrice = row.bottomPriorHigh * (1 - params.bottomDrawdownPct / 100);
+    if (row.close > maximumBottomPrice || row.close <= row.bottomPriorCloseHigh) return false;
+  }
   return true;
 }
 
@@ -365,7 +396,8 @@ function calculateMetrics(
   };
 }
 
-export function validateParams(params: StrategyParams): string[] {
+export function validateParams(inputParams: StrategyParams): string[] {
+  const params = normalizeStrategyParams(inputParams);
   const errors: string[] = [];
   if (params.priceMin < 0 || params.priceMin >= params.priceMax) errors.push("价格上限必须大于下限");
   if (params.gainMinPct >= params.gainMaxPct) errors.push("涨幅上限必须大于下限");
@@ -375,13 +407,23 @@ export function validateParams(params: StrategyParams): string[] {
   if (params.emaEnabled && !(params.emaShort < params.emaMedium && params.emaMedium < params.emaLong)) {
     errors.push("EMA周期必须满足短期 < 中期 < 长期");
   }
+  if (params.bottomEnabled && ![20, 60, 120].includes(params.bottomLookback)) {
+    errors.push("反转过滤的回撤观察期仅支持20、60或120日");
+  }
+  if (params.bottomEnabled && (params.bottomDrawdownPct <= 0 || params.bottomDrawdownPct >= 100)) {
+    errors.push("反转过滤的最小回撤必须大于0且小于100%");
+  }
+  if (params.bottomEnabled && ![2, 3, 5].includes(params.bottomConfirmDays)) {
+    errors.push("反转过滤的确认突破仅支持2、3或5日");
+  }
   if (params.maxPositions < 1) errors.push("最大持仓数至少为1");
   if (params.holdingDays < 1) errors.push("持有天数至少为1");
   if (params.initialCapital <= 0) errors.push("初始资金必须大于0");
   return errors;
 }
 
-export function runBacktest(rows: MarketRow[], params: StrategyParams): BacktestResult {
+export function runBacktest(rows: MarketRow[], inputParams: StrategyParams): BacktestResult {
+  const params = normalizeStrategyParams(inputParams);
   const errors = validateParams(params);
   if (errors.length) throw new Error(errors.join("；"));
   const features = buildFeatures(rows, params);
@@ -577,7 +619,7 @@ export type SweepDefinition = Partial<Record<
 
 export function createParameterGrid(base: StrategyParams, sweep: SweepDefinition): StrategyParams[] {
   const entries = Object.entries(sweep).filter(([, values]) => values && values.length) as Array<[keyof SweepDefinition, number[]]>;
-  let combinations: StrategyParams[] = [{ ...base }];
+  let combinations: StrategyParams[] = [normalizeStrategyParams(base)];
   for (const [key, values] of entries) {
     combinations = combinations.flatMap((combination) => values.map((value) => ({ ...combination, [key]: value })));
   }

@@ -1,6 +1,55 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULT_PARAMS, createParameterGrid, generateDemoData, parseMarketCsv, runBacktest } from "../lib/backtest.ts";
+import type { MarketRow } from "../lib/backtest.ts";
+
+function bottomScenario(priorHigh = 20, priorCloseSpike = false): MarketRow[] {
+  const rows: MarketRow[] = [];
+  for (let index = 0; index < 60; index += 1) {
+    const date = new Date(Date.UTC(2025, 0, 1 + index)).toISOString().slice(0, 10);
+    rows.push({
+      date,
+      symbol: "000001",
+      open: 10,
+      high: priorHigh,
+      low: 9.5,
+      close: priorCloseSpike && index === 57 ? 12 : 10,
+      volume: 1_000,
+      amount: 10_000,
+    });
+  }
+  rows.push({
+    date: new Date(Date.UTC(2025, 0, 61)).toISOString().slice(0, 10),
+    symbol: "000001",
+    open: 10,
+    high: 30,
+    low: 9.8,
+    close: 10.5,
+    volume: 1_000,
+    amount: 10_500,
+  });
+  rows.push({
+    date: new Date(Date.UTC(2025, 0, 62)).toISOString().slice(0, 10),
+    symbol: "000001",
+    open: 10.6,
+    high: 10.9,
+    low: 10.4,
+    close: 10.7,
+    volume: 1_000,
+    amount: 10_700,
+  });
+  rows.push({
+    date: new Date(Date.UTC(2025, 0, 63)).toISOString().slice(0, 10),
+    symbol: "000001",
+    open: 11,
+    high: 11.2,
+    low: 10.8,
+    close: 11.1,
+    volume: 1_000,
+    amount: 11_100,
+  });
+  return rows;
+}
 
 test("CSV parser accepts the documented minimum schema", () => {
   const rows = parseMarketCsv([
@@ -36,4 +85,38 @@ test("parameter grid returns the cartesian product", () => {
     volumeRatio: [0.6, 0.8],
   });
   assert.equal(grid.length, 12);
+});
+
+test("reversal filter uses only prior bars and accepts a confirmed rebound", () => {
+  const result = runBacktest(bottomScenario(), {
+    ...DEFAULT_PARAMS,
+    bottomEnabled: true,
+    volumeEnabled: false,
+    gainMinPct: 3,
+    gainMaxPct: 15,
+  });
+  assert.equal(result.metrics.signalCount, 1);
+  assert.equal(result.trades.length, 1);
+});
+
+test("reversal filter rejects a rebound that has not broken prior closes", () => {
+  const result = runBacktest(bottomScenario(20, true), {
+    ...DEFAULT_PARAMS,
+    bottomEnabled: true,
+    volumeEnabled: false,
+    gainMinPct: 3,
+    gainMaxPct: 15,
+  });
+  assert.equal(result.metrics.signalCount, 0);
+});
+
+test("signal-day high is excluded from the bottom drawdown window", () => {
+  const result = runBacktest(bottomScenario(12), {
+    ...DEFAULT_PARAMS,
+    bottomEnabled: true,
+    volumeEnabled: false,
+    gainMinPct: 3,
+    gainMaxPct: 15,
+  });
+  assert.equal(result.metrics.signalCount, 0);
 });

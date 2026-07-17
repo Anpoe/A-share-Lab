@@ -12,6 +12,7 @@ import {
   createParameterGrid,
   generateDemoData,
   metricValue,
+  normalizeStrategyParams,
   numberList,
   parseMarketCsv,
   runBacktest,
@@ -20,6 +21,14 @@ import {
 
 type Tab = "manual" | "auto" | "history";
 type DataSource = "demo" | "csv" | "tdx";
+type SweepKey = keyof SweepDefinition;
+type SweepTextKey = Exclude<SweepKey, "priceMax">;
+type SweepTextState = Record<SweepTextKey, string>;
+
+type OptimizationContext = {
+  parameterKeys?: SweepKey[];
+  sweep?: SweepDefinition;
+};
 
 type LocalPreset = {
   id: number;
@@ -37,7 +46,13 @@ type HistoryItem = {
   endDate: string | null;
   params: StrategyParams;
   metrics: BacktestResult["metrics"];
-  summary: { dataName?: string; metric?: OptimizationMetric; combinationCount?: number; completedCount?: number };
+  summary: {
+    dataName?: string;
+    metric?: OptimizationMetric;
+    combinationCount?: number;
+    completedCount?: number;
+    context?: OptimizationContext;
+  };
   createdAt: string;
 };
 
@@ -46,7 +61,25 @@ type HistoryDetail = HistoryItem & {
     results: BacktestResult[];
     metric: OptimizationMetric;
     combinationCount: number;
+    context?: OptimizationContext;
   };
+};
+
+type OptimizationJob = {
+  id: string;
+  status: "queued" | "running" | "completed" | "cancelled" | "failed";
+  metric: OptimizationMetric;
+  totalCount: number;
+  processedCount: number;
+  successCount: number;
+  failedCount: number;
+  cancelRequested: boolean;
+  progressPct: number;
+  error: string;
+  historyId: number | null;
+  context?: OptimizationContext;
+  results?: BacktestResult[];
+  failures?: Array<{ comboIndex: number; error: string; attempts: number; elapsedSeconds: number }>;
 };
 
 type TdxStatus = {
@@ -55,6 +88,7 @@ type TdxStatus = {
   zipExists: boolean;
   zipSizeMb: number;
   databaseExists: boolean;
+  bottomFeaturesReady: boolean;
   rows?: number;
   symbols?: number;
   minDate?: string;
@@ -68,6 +102,124 @@ const DATA_API = "/local-api";
 
 const money = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
 const number2 = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const SWEEP_KEYS: SweepKey[] = [
+  "priceMin", "priceMax", "gainMinPct", "gainMaxPct", "volumeWindow",
+  "volumeRatio", "efficiencyLookback", "holdingDays", "maxDailyEntries", "maxPositions",
+];
+
+const SWEEP_TEXT_KEYS: SweepTextKey[] = [
+  "priceMin", "gainMinPct", "gainMaxPct", "volumeWindow", "volumeRatio",
+  "efficiencyLookback", "holdingDays", "maxDailyEntries", "maxPositions",
+];
+
+const PARAMETER_LABELS: Record<keyof StrategyParams, string> = {
+  priceMin: "最低价格",
+  priceMax: "最高价格",
+  gainMinPct: "最低涨幅",
+  gainMaxPct: "最高涨幅",
+  marketCapEnabled: "历史市值筛选",
+  marketCapMinYi: "最低市值",
+  marketCapMaxYi: "最高市值",
+  excludeLimitUp: "排除涨停",
+  excludeSt: "排除ST",
+  volumeEnabled: "缩量筛选",
+  volumeWindow: "成交量均线",
+  volumeRatio: "缩量系数",
+  efficiencyEnabled: "效率局部最大",
+  efficiencyLookback: "效率回看",
+  emaEnabled: "EMA多头趋势",
+  emaShort: "短期EMA",
+  emaMedium: "中期EMA",
+  emaLong: "长期EMA",
+  bottomEnabled: "反转过滤",
+  bottomLookback: "回撤观察",
+  bottomDrawdownPct: "最小回撤",
+  bottomConfirmDays: "确认突破",
+  maxDailyEntries: "每日最多入选",
+  maxPositions: "最大持仓",
+  holdingDays: "持有交易日",
+  initialCapital: "初始资金",
+  commissionRate: "佣金率",
+  minimumCommission: "最低佣金",
+  stampDutyRate: "印花税率",
+  slippageBps: "滑点",
+};
+
+function parameterValue(key: keyof StrategyParams, value: StrategyParams[keyof StrategyParams]): string {
+  if (typeof value === "boolean") return value ? "开启" : "关闭";
+  const numeric = Number(value);
+  if (["priceMin", "priceMax"].includes(key)) return `${numeric}元`;
+  if (["gainMinPct", "gainMaxPct", "bottomDrawdownPct"].includes(key)) return `${numeric}%`;
+  if (["marketCapMinYi", "marketCapMaxYi"].includes(key)) return `${numeric}亿元`;
+  if (key === "volumeWindow") return `MA${numeric}`;
+  if (["efficiencyLookback", "bottomLookback", "bottomConfirmDays", "holdingDays"].includes(key)) return `${numeric}日`;
+  if (["maxDailyEntries", "maxPositions"].includes(key)) return `${numeric}只`;
+  if (key === "initialCapital") return `¥${money.format(numeric)}`;
+  if (["commissionRate", "stampDutyRate"].includes(key)) return `${number2.format(numeric * 100)}%`;
+  if (key === "minimumCommission") return `¥${numeric}`;
+  if (key === "slippageBps") return `${numeric}bp`;
+  return String(value);
+}
+
+function activeStrategyKeys(params: StrategyParams): Array<keyof StrategyParams> {
+  const keys: Array<keyof StrategyParams> = [
+    "priceMin", "priceMax", "gainMinPct", "gainMaxPct", "excludeLimitUp", "excludeSt",
+    "marketCapEnabled",
+  ];
+  if (params.marketCapEnabled) keys.push("marketCapMinYi", "marketCapMaxYi");
+  keys.push("volumeEnabled");
+  if (params.volumeEnabled) keys.push("volumeWindow", "volumeRatio");
+  keys.push("efficiencyEnabled");
+  if (params.efficiencyEnabled) keys.push("efficiencyLookback");
+  keys.push("emaEnabled");
+  if (params.emaEnabled) keys.push("emaShort", "emaMedium", "emaLong");
+  keys.push("bottomEnabled");
+  if (params.bottomEnabled) keys.push("bottomLookback", "bottomDrawdownPct", "bottomConfirmDays");
+  keys.push(
+    "maxDailyEntries", "maxPositions", "holdingDays", "initialCapital",
+    "commissionRate", "minimumCommission", "stampDutyRate", "slippageBps",
+  );
+  return keys;
+}
+
+function sweepKeys(sweep?: SweepDefinition): SweepKey[] {
+  if (!sweep) return [];
+  return Object.entries(sweep)
+    .filter(([, values]) => Array.isArray(values) && values.length > 0)
+    .map(([key]) => key as SweepKey);
+}
+
+function inferSweepFromResults(results: BacktestResult[]): SweepDefinition {
+  const inferred: SweepDefinition = {};
+  for (const key of SWEEP_KEYS) {
+    const values = [...new Set(results.map((result) => Number(result.params[key])).filter(Number.isFinite))];
+    if (values.length > 1) inferred[key] = values;
+  }
+  return inferred;
+}
+
+function optimizationContextFromHistory(detail: HistoryDetail): OptimizationContext {
+  if (detail.mode !== "optimization") return {};
+  const payload = detail.result as Exclude<HistoryDetail["result"], BacktestResult>;
+  const stored = payload.context ?? detail.summary.context;
+  if (stored?.sweep) {
+    return {
+      sweep: stored.sweep,
+      parameterKeys: stored.parameterKeys?.length ? stored.parameterKeys : sweepKeys(stored.sweep),
+    };
+  }
+  const inferredSweep = inferSweepFromResults(payload.results ?? []);
+  return { sweep: inferredSweep, parameterKeys: sweepKeys(inferredSweep) };
+}
+
+function ParameterChips({ params, keys }: { params: StrategyParams; keys: Array<keyof StrategyParams> }) {
+  return <div className="parameter-chips">{keys.map((key) => (
+    <span className="parameter-chip" key={key}>
+      <small>{PARAMETER_LABELS[key]}</small><strong>{parameterValue(key, params[key])}</strong>
+    </span>
+  ))}</div>;
+}
 
 function classFor(value: number, inverse = false): string {
   if (value === 0) return "metric-neutral";
@@ -182,6 +334,13 @@ function ResultView({ result }: { result: BacktestResult }) {
   return (
     <div className="result-stack">
       <MetricCards result={result} />
+      <section className="panel strategy-summary-panel">
+        <div className="panel-heading">
+          <div><span className="eyebrow">STRATEGY PARAMETERS</span><h2>本次策略参数</h2></div>
+          <span className="muted">仅隐藏未启用筛选的内部数值</span>
+        </div>
+        <ParameterChips params={result.params} keys={activeStrategyKeys(result.params)} />
+      </section>
       <section className="panel chart-panel">
         <div className="panel-heading">
           <div>
@@ -300,12 +459,15 @@ export default function BacktestWorkbench() {
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
   const cancelRef = useRef(false);
+  const monitoringJobRef = useRef<string | null>(null);
+  const [optimizationJob, setOptimizationJob] = useState<OptimizationJob | null>(null);
+  const [resultContext, setResultContext] = useState<OptimizationContext>({});
   const [metric, setMetric] = useState<OptimizationMetric>("calmar");
   const [presetName, setPresetName] = useState("");
   const [presets, setPresets] = useState<LocalPreset[]>([]);
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
   const [storageBusy, setStorageBusy] = useState(false);
-  const [sweepText, setSweepText] = useState({
+  const [sweepText, setSweepText] = useState<SweepTextState>({
     priceMin: "3,5",
     gainMinPct: "2,3,4",
     gainMaxPct: "10,15",
@@ -342,14 +504,41 @@ export default function BacktestWorkbench() {
   }), [params.efficiencyEnabled, params.volumeEnabled, sweepText]);
 
   const combinationCount = useMemo(() => createParameterGrid(params, sweep).length, [params, sweep]);
+  const resultParameterKeys = useMemo<SweepKey[]>(() => {
+    const stored = (resultContext.parameterKeys ?? []).filter((key) => key in PARAMETER_LABELS);
+    if (stored.length) return stored;
+    const fromSweep = sweepKeys(resultContext.sweep);
+    if (fromSweep.length) return fromSweep;
+    return sweepKeys(inferSweepFromResults(autoResults));
+  }, [autoResults, resultContext]);
+
   const update = <K extends keyof StrategyParams>(key: K, value: StrategyParams[K]) => {
     setParams((current) => ({ ...current, [key]: value }));
   };
 
+  const restoreSweepDefinition = useCallback((restored?: SweepDefinition, baseParams?: StrategyParams) => {
+    if (!restored) return;
+    setSweepText((current) => {
+      const next = { ...current };
+      for (const key of SWEEP_TEXT_KEYS) {
+        const values = restored[key];
+        if (values?.length) next[key] = values.join(",");
+        else if (baseParams && typeof baseParams[key] === "number") next[key] = String(baseParams[key]);
+      }
+      return next;
+    });
+  }, []);
+
   const readApi = useCallback(async <T,>(path: string, options?: RequestInit): Promise<T> => {
     const response = await fetch(`${DATA_API}${path}`, options);
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.detail ?? "本地保存服务请求失败");
+    const responseText = await response.text();
+    let payload: { detail?: string } & Record<string, unknown> = {};
+    try {
+      payload = responseText ? JSON.parse(responseText) as typeof payload : {};
+    } catch {
+      throw new Error(`本地服务返回异常（HTTP ${response.status}）：${responseText || "空响应"}`);
+    }
+    if (!response.ok) throw new Error(payload.detail ?? `本地服务请求失败（HTTP ${response.status}）`);
     return payload as T;
   }, []);
 
@@ -362,6 +551,66 @@ export default function BacktestWorkbench() {
     const payload = await readApi<{ items: HistoryItem[] }>("/history?limit=200", { cache: "no-store" });
     setHistoryItems(payload.items);
   }, [readApi]);
+
+  const monitorOptimizationJob = useCallback(async (jobId: string) => {
+    if (monitoringJobRef.current === jobId) return;
+    monitoringJobRef.current = jobId;
+    setRunning(true);
+    setTab("auto");
+    let reconnectCount = 0;
+    while (monitoringJobRef.current === jobId) {
+      try {
+        const job = await readApi<OptimizationJob>(`/tdx/optimization-jobs/${jobId}`, { cache: "no-store" });
+        reconnectCount = 0;
+        setOptimizationJob(job);
+        if (job.context) setResultContext(job.context);
+        setMetric(job.metric);
+        setProgress(job.progressPct);
+        if (["completed", "cancelled", "failed"].includes(job.status)) {
+          let detail = await readApi<OptimizationJob>(`/tdx/optimization-jobs/${jobId}?includeResults=true`, { cache: "no-store" });
+          // 任务状态与历史记录分别落盘，极短时间内可能先看到终态；等待历史编号可避免刷新后历史缺席。
+          for (let attempt = 0; attempt < 3 && detail.successCount > 0 && !detail.historyId; attempt += 1) {
+            await new Promise((resolve) => window.setTimeout(resolve, 250));
+            detail = await readApi<OptimizationJob>(`/tdx/optimization-jobs/${jobId}?includeResults=true`, { cache: "no-store" });
+          }
+          setOptimizationJob(detail);
+          if (detail.context) setResultContext(detail.context);
+          setAutoResults(detail.results ?? []);
+          await refreshHistory();
+          if (detail.status === "completed") {
+            setNotice(`后台遍历完成：成功 ${detail.successCount} 组，失败 ${detail.failedCount} 组`);
+            if (detail.failedCount) setError(`有 ${detail.failedCount} 组参数失败，可在后台日志中查看详情`);
+          } else if (detail.status === "cancelled") {
+            setNotice(`遍历已取消，已保留 ${detail.successCount} 组成功结果`);
+          } else {
+            setError(detail.error || "后台遍历任务失败");
+          }
+          monitoringJobRef.current = null;
+          setRunning(false);
+          return;
+        }
+      } catch (reason) {
+        reconnectCount += 1;
+        const message = reason instanceof Error ? reason.message : "本地服务暂时无法连接";
+        setNotice(`进度连接暂时中断，后台任务仍会继续；正在第 ${reconnectCount} 次重连…`);
+        if (reconnectCount >= 3) setError(message);
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, reconnectCount ? 2000 : 1000));
+    }
+  }, [readApi, refreshHistory]);
+
+  const resumeActiveOptimization = useCallback(async () => {
+    const payload = await readApi<{ job: OptimizationJob | null }>("/tdx/optimization-jobs/active", { cache: "no-store" });
+    if (!payload.job) return;
+    setOptimizationJob(payload.job);
+    if (payload.job.context) {
+      setResultContext(payload.job.context);
+      restoreSweepDefinition(payload.job.context.sweep);
+    }
+    setProgress(payload.job.progressPct);
+    setNotice(`已恢复后台遍历任务：${payload.job.processedCount}/${payload.job.totalCount} 组`);
+    void monitorOptimizationJob(payload.job.id);
+  }, [monitorOptimizationJob, readApi, restoreSweepDefinition]);
 
   const saveCurrentPreset = async () => {
     try {
@@ -400,7 +649,7 @@ export default function BacktestWorkbench() {
   };
 
   const applyPreset = (preset: LocalPreset) => {
-    setParams(preset.params);
+    setParams(normalizeStrategyParams(preset.params));
     setManualResult(null);
     setAutoResults([]);
     setNotice(`已载入参数预设“${preset.name}”`);
@@ -451,9 +700,12 @@ export default function BacktestWorkbench() {
       void Promise.all([refreshPresets(), refreshHistory()]).catch(() => {
         setError("本地保存服务暂不可用，请确认后端已启动");
       });
+      void resumeActiveOptimization().catch(() => {
+        // 没有活动任务或后端尚未就绪时，不影响手动回测页面。
+      });
     }, 0);
     return () => window.clearTimeout(timeout);
-  }, [fetchTdxStatus, refreshHistory, refreshPresets]);
+  }, [fetchTdxStatus, refreshHistory, refreshPresets, resumeActiveOptimization]);
 
   const handleFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -538,13 +790,13 @@ export default function BacktestWorkbench() {
 
   const runOptimization = async () => {
     const grid = createParameterGrid(params, sweep);
+    const context: OptimizationContext = { parameterKeys: sweepKeys(sweep), sweep };
     if (!grid.length) {
       setError("没有有效参数组合，请检查候选值。 ");
       return;
     }
-    const maxCombinations = dataSource === "tdx" ? 500 : 5000;
-    if (grid.length > maxCombinations) {
-      setError(`当前有 ${grid.length} 组组合，${dataSource === "tdx" ? "真实全市场" : "浏览器"}模式暂时限制在 ${maxCombinations} 组以内。`);
+    if (dataSource !== "tdx" && grid.length > 5000) {
+      setError(`当前有 ${grid.length} 组组合，浏览器演示/CSV模式暂时限制在5000组以内；真实TDX模式已经取消组合数量限制。`);
       return;
     }
     setError("");
@@ -552,31 +804,44 @@ export default function BacktestWorkbench() {
     setRunning(true);
     setProgress(0);
     setAutoResults([]);
+    setResultContext(context);
     cancelRef.current = false;
+
+    if (dataSource === "tdx") {
+      try {
+        const job = await readApi<OptimizationJob>("/tdx/optimization-jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            metric,
+            context,
+            jobs: grid.map((jobParams) => ({
+              params: jobParams,
+              startDate: realStartDate,
+              endDate: realEndDate,
+              detailed: false,
+            })),
+          }),
+        });
+        setOptimizationJob(job);
+        setNotice(`后台遍历任务已创建：共 ${job.totalCount} 组。关闭或刷新页面不会中断。`);
+        void monitorOptimizationJob(job.id);
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "无法创建后台遍历任务");
+        setRunning(false);
+      }
+      return;
+    }
+
+    setOptimizationJob(null);
     const results: BacktestResult[] = [];
     try {
-      if (dataSource === "tdx") {
-        for (let index = 0; index < grid.length; index += 10) {
-          if (cancelRef.current) break;
-          const batch = grid.slice(index, index + 10);
-          const response = await fetch(`${DATA_API}/tdx/optimize`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ jobs: batch.map((jobParams) => ({ params: jobParams, startDate: realStartDate, endDate: realEndDate, detailed: false })) }),
-          });
-          const payload = await response.json();
-          if (!response.ok) throw new Error(payload.detail ?? "TDX参数遍历失败");
-          results.push(...payload.results as BacktestResult[]);
-          setProgress((Math.min(index + batch.length, grid.length) / grid.length) * 100);
-        }
-      } else {
-        for (let index = 0; index < grid.length; index += 1) {
-          if (cancelRef.current) break;
-          results.push(runBacktest(rows, grid[index]));
-          if (index % 5 === 0 || index === grid.length - 1) {
-            setProgress(((index + 1) / grid.length) * 100);
-            await new Promise((resolve) => window.setTimeout(resolve, 0));
-          }
+      for (let index = 0; index < grid.length; index += 1) {
+        if (cancelRef.current) break;
+        results.push(runBacktest(rows, grid[index]));
+        if (index % 5 === 0 || index === grid.length - 1) {
+          setProgress(((index + 1) / grid.length) * 100);
+          await new Promise((resolve) => window.setTimeout(resolve, 0));
         }
       }
       results.sort((a, b) => metricValue(b, metric) - metricValue(a, metric));
@@ -587,8 +852,8 @@ export default function BacktestWorkbench() {
           await persistHistory({
             mode: "optimization",
             result: topResults[0],
-            resultPayload: { results: topResults, metric, combinationCount: grid.length },
-            summary: { metric, combinationCount: grid.length, completedCount: results.length },
+            resultPayload: { results: topResults, metric, combinationCount: grid.length, context },
+            summary: { metric, combinationCount: grid.length, completedCount: results.length, context },
           });
           setNotice(`本次遍历已保存：完成 ${results.length} 组，保留前 ${topResults.length} 名`);
         } catch (saveReason) {
@@ -602,14 +867,29 @@ export default function BacktestWorkbench() {
     }
   };
 
+  const stopOptimization = async () => {
+    if (optimizationJob && ["queued", "running"].includes(optimizationJob.status)) {
+      try {
+        const job = await readApi<OptimizationJob>(`/tdx/optimization-jobs/${optimizationJob.id}/cancel`, { method: "POST" });
+        setOptimizationJob(job);
+        setNotice("已发送取消请求；当前组合完成后停止，并保留已有结果。 ");
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "取消后台任务失败");
+      }
+      return;
+    }
+    cancelRef.current = true;
+  };
+
   const applyResult = async (result: BacktestResult) => {
-    setParams(result.params);
+    const normalizedParams = normalizeStrategyParams(result.params);
+    setParams(normalizedParams);
     setTab("manual");
     window.scrollTo({ top: 0, behavior: "smooth" });
     if (dataSource === "tdx") {
       try {
         setRunning(true);
-        setManualResult(await requestRealBacktest(result.params));
+        setManualResult(await requestRealBacktest(normalizedParams));
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : "读取组合明细失败");
       } finally {
@@ -625,7 +905,8 @@ export default function BacktestWorkbench() {
       setStorageBusy(true);
       setError("");
       const detail = await readApi<HistoryDetail>(`/history/${item.id}`, { cache: "no-store" });
-      setParams(detail.params);
+      const restoredParams = normalizeStrategyParams(detail.params);
+      setParams(restoredParams);
       if (detail.source === "tdx") {
         setDataSource("tdx");
         setDataName("TDX沪深京真实日线");
@@ -637,6 +918,9 @@ export default function BacktestWorkbench() {
         setTab("manual");
       } else {
         const optimization = detail.result as Exclude<HistoryDetail["result"], BacktestResult>;
+        const restoredContext = optimizationContextFromHistory(detail);
+        setResultContext(restoredContext);
+        restoreSweepDefinition(restoredContext.sweep, restoredParams);
         setAutoResults(optimization.results ?? []);
         setMetric(optimization.metric ?? "calmar");
         setTab("auto");
@@ -645,6 +929,41 @@ export default function BacktestWorkbench() {
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "读取历史记录失败");
+    } finally {
+      setStorageBusy(false);
+    }
+  };
+
+  const restoreHistory = async (item: HistoryItem) => {
+    try {
+      setStorageBusy(true);
+      setError("");
+      const detail = await readApi<HistoryDetail>(`/history/${item.id}`, { cache: "no-store" });
+      const restoredParams = normalizeStrategyParams(detail.params);
+      setParams(restoredParams);
+      if (detail.source === "tdx") {
+        setDataSource("tdx");
+        setDataName("TDX沪深京真实日线");
+        if (detail.startDate) setRealStartDate(detail.startDate);
+        if (detail.endDate) setRealEndDate(detail.endDate);
+      }
+      if (detail.mode === "optimization") {
+        const restoredContext = optimizationContextFromHistory(detail);
+        setResultContext(restoredContext);
+        restoreSweepDefinition(restoredContext.sweep, restoredParams);
+        const optimization = detail.result as Exclude<HistoryDetail["result"], BacktestResult>;
+        setMetric(optimization.metric ?? detail.summary.metric ?? "calmar");
+        setAutoResults([]);
+        setTab("auto");
+        setNotice("已恢复最佳组合、遍历候选值、排序目标和回测区间，可重新遍历");
+      } else {
+        setManualResult(null);
+        setTab("manual");
+        setNotice("已恢复手动回测参数和回测区间，可重新运行");
+      }
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "恢复历史参数失败");
     } finally {
       setStorageBusy(false);
     }
@@ -666,6 +985,12 @@ export default function BacktestWorkbench() {
   };
 
   const best = autoResults[0];
+  const displayedResultParameterKeys: Array<keyof StrategyParams> = resultParameterKeys.length
+    ? resultParameterKeys
+    : best ? activeStrategyKeys(best.params) : [];
+  const needsBottomFeatureImport = Boolean(
+    params.bottomEnabled && tdxStatus?.databaseExists && !tdxStatus.bottomFeaturesReady,
+  );
 
   return (
     <main className="app-shell">
@@ -698,16 +1023,16 @@ export default function BacktestWorkbench() {
               setAutoResults([]);
             }}>恢复演示数据</button>
             <button className={`tdx-button ${dataSource === "tdx" ? "selected" : ""}`} type="button" disabled={!tdxStatus || tdxImporting} onClick={() => {
-              if (tdxStatus?.databaseExists) {
+              if (needsBottomFeatureImport || !tdxStatus?.databaseExists) {
+                void importTdxData();
+              } else {
                 setDataSource("tdx");
                 setDataName("TDX沪深京真实日线");
                 setManualResult(null);
                 setAutoResults([]);
-              } else {
-                void importTdxData();
               }
             }}>
-              {!tdxStatus ? "TDX数据服务未启动" : tdxImporting || tdxStatus.import.running ? `正在导入 ${tdxStatus.import.progress.toFixed(0)}%` : tdxStatus.databaseExists ? "使用TDX真实日线" : "导入 hsjday.zip"}
+              {!tdxStatus ? "TDX数据服务未启动" : tdxImporting || tdxStatus.import.running ? `正在导入 ${tdxStatus.import.progress.toFixed(0)}%` : needsBottomFeatureImport ? "升级TDX反转特征" : tdxStatus.databaseExists ? "使用TDX真实日线" : "导入 hsjday.zip"}
             </button>
             <div className="data-range"><span>{dataSource === "tdx" ? tdxStatus?.minDate : dataSummary.first}</span><b>→</b><span>{dataSource === "tdx" ? tdxStatus?.maxDate : dataSummary.last}</span></div>
             {dataSource === "tdx" && <div className="real-date-range">
@@ -736,7 +1061,7 @@ export default function BacktestWorkbench() {
           </section>
 
           <section className="side-section">
-            <div className="side-title"><span>03</span><h2>量价与趋势</h2></div>
+            <div className="side-title"><span>03</span><h2>量价、反转与趋势</h2></div>
             <Toggle label="缩量筛选" checked={params.volumeEnabled} onChange={(value) => update("volumeEnabled", value)} />
             {params.volumeEnabled && <div className="two-columns nested-controls">
               <NumberControl label="成交量均线" value={params.volumeWindow} onChange={(value) => update("volumeWindow", Math.round(value))} min={2} suffix="日" />
@@ -752,6 +1077,15 @@ export default function BacktestWorkbench() {
               <NumberControl label="中" value={params.emaMedium} onChange={(value) => update("emaMedium", Math.round(value))} />
               <NumberControl label="长" value={params.emaLong} onChange={(value) => update("emaLong", Math.round(value))} />
             </div>}
+            <Toggle label="反转过滤（低位 + 突破确认）" checked={params.bottomEnabled} onChange={(value) => update("bottomEnabled", value)} />
+            {params.bottomEnabled && <>
+              <div className="three-columns nested-controls">
+                <NumberControl label="回撤观察" value={params.bottomLookback} onChange={(value) => update("bottomLookback", Math.round(value))} min={20} suffix="日" />
+                <NumberControl label="最小回撤" value={params.bottomDrawdownPct} onChange={(value) => update("bottomDrawdownPct", value)} step={1} min={1} suffix="%" />
+                <NumberControl label="确认突破" value={params.bottomConfirmDays} onChange={(value) => update("bottomConfirmDays", Math.round(value))} min={2} suffix="日" />
+              </div>
+              <p className="rule-note">T日收盘需低于T-1之前阶段高点至少设定回撤，并突破此前N日最高收盘价。回撤观察支持20/60/120日，确认支持2/3/5日。</p>
+            </>}
           </section>
 
           <section className="side-section">
@@ -858,16 +1192,23 @@ export default function BacktestWorkbench() {
                     <option value="sharpe">Sharpe</option>
                     <option value="winRatePct">胜率</option>
                   </select></label>
-                  {!running ? <button className="primary-button" type="button" onClick={runOptimization}>开始遍历</button> : <button className="stop-button" type="button" onClick={() => { cancelRef.current = true; }}>停止遍历</button>}
+                  {!running ? <button className="primary-button" type="button" onClick={runOptimization}>开始遍历</button> : <button className="stop-button" type="button" onClick={stopOptimization}>{optimizationJob?.cancelRequested ? "正在取消…" : "停止遍历"}</button>}
                 </div>
-                {running && <div className="progress-row"><div><i style={{ width: `${progress}%` }} /></div><span>{progress.toFixed(0)}%</span></div>}
+                {running && <>
+                  <div className="progress-row"><div><i style={{ width: `${progress}%` }} /></div><span>{progress.toFixed(0)}%</span></div>
+                  {optimizationJob && <div className="job-progress-detail">
+                    <span>任务 {optimizationJob.id.slice(0, 8)}</span>
+                    <span>{optimizationJob.processedCount}/{optimizationJob.totalCount} 已处理</span>
+                    <span>{optimizationJob.successCount} 成功</span>
+                    <span>{optimizationJob.failedCount} 失败</span>
+                    <span>{optimizationJob.status === "queued" ? "等待执行" : optimizationJob.cancelRequested ? "等待取消" : "后台运行中"}</span>
+                  </div>}
+                </>}
               </section>
 
               {best && <section className="best-card">
                 <div><span>当前最佳 · {metric}</span><strong>{number2.format(metricValue(best, metric))}</strong></div>
-                <div className="best-params">
-                  <span>价格≥{best.params.priceMin}</span><span>涨幅{best.params.gainMinPct}～{best.params.gainMaxPct}%</span><span>量比{best.params.volumeRatio}</span><span>持有{best.params.holdingDays}日</span>
-                </div>
+                <ParameterChips params={best.params} keys={displayedResultParameterKeys} />
                 <button type="button" onClick={() => applyResult(best)}>应用并查看明细</button>
               </section>}
 
@@ -875,15 +1216,15 @@ export default function BacktestWorkbench() {
                 <div className="panel-heading"><div><span className="eyebrow">TOP 50</span><h2>参数组合排名</h2></div><span className="muted">仅展示本次遍历前50组</span></div>
                 <div className="table-wrap">
                   <table>
-                    <thead><tr><th>#</th><th>最低价</th><th>涨幅区间</th><th>量均线</th><th>量比</th><th>持有</th><th>年化</th><th>回撤</th><th>Calmar</th><th>交易数</th><th /></tr></thead>
+                    <thead><tr><th>#</th><th>本次遍历参数</th><th>年化</th><th>回撤</th><th>Calmar</th><th>交易数</th><th /></tr></thead>
                     <tbody>{autoResults.map((result, index) => <tr key={`${index}-${result.params.priceMin}-${result.params.volumeRatio}-${result.params.holdingDays}`}>
-                      <td className="rank-cell">{index + 1}</td><td>{result.params.priceMin}</td><td>{result.params.gainMinPct}～{result.params.gainMaxPct}%</td><td>MA{result.params.volumeWindow}</td><td>{result.params.volumeRatio}</td><td>{result.params.holdingDays}日</td><td className={classFor(result.metrics.annualizedReturnPct)}>{result.metrics.annualizedReturnPct.toFixed(2)}%</td><td className="metric-bad">{result.metrics.maxDrawdownPct.toFixed(2)}%</td><td>{result.metrics.calmar.toFixed(2)}</td><td>{result.metrics.tradeCount}</td><td><button className="table-action" type="button" onClick={() => applyResult(result)}>查看</button></td>
+                      <td className="rank-cell">{index + 1}</td><td className="parameter-combo-cell"><ParameterChips params={result.params} keys={displayedResultParameterKeys} /></td><td className={classFor(result.metrics.annualizedReturnPct)}>{result.metrics.annualizedReturnPct.toFixed(2)}%</td><td className="metric-bad">{result.metrics.maxDrawdownPct.toFixed(2)}%</td><td>{result.metrics.calmar.toFixed(2)}</td><td>{result.metrics.tradeCount}</td><td><button className="table-action" type="button" onClick={() => applyResult(result)}>查看</button></td>
                     </tr>)}</tbody>
                   </table>
                 </div>
               </section>}
 
-              {!running && !autoResults.length && <section className="empty-state panel"><span>AUTO SEARCH</span><h2>设置候选值，遍历所有有效组合</h2><p>第一阶段最多运行5000组；结果可按Calmar、收益、Sharpe或胜率排序。</p></section>}
+              {!running && !autoResults.length && <section className="empty-state panel"><span>AUTO SEARCH</span><h2>设置候选值，遍历所有有效组合</h2><p>{dataSource === "tdx" ? "真实日线由后台逐组计算并保存检查点，不限制组合数量。" : "演示/CSV模式最多运行5000组。"}结果可按Calmar、收益、Sharpe或胜率排序。</p></section>}
             </div>
           )}
 
@@ -917,7 +1258,7 @@ export default function BacktestWorkbench() {
                           <td>
                             <div className="history-actions">
                               <button type="button" disabled={storageBusy} onClick={() => viewHistory(item)}>查看</button>
-                              <button type="button" onClick={() => { setParams(item.params); setNotice("已恢复历史参数，可重新运行"); }}>恢复参数</button>
+                              <button type="button" disabled={storageBusy} onClick={() => void restoreHistory(item)}>恢复参数</button>
                               <button className="danger" type="button" disabled={storageBusy} onClick={() => removeHistory(item)}>删除</button>
                             </div>
                           </td>

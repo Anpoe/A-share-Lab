@@ -1,8 +1,9 @@
 import io
 import struct
 import unittest
+from datetime import date, timedelta
 
-from tdx_service import matching_entry, parse_entry
+from tdx_service import matching_entry, parse_entry, sql_feature_columns
 
 
 class TdxParserTests(unittest.TestCase):
@@ -46,6 +47,31 @@ class TdxParserTests(unittest.TestCase):
         frame = parse_entry(io.BytesIO(b"".join(records)), "SZ", "000001")
         self.assertAlmostEqual(frame.iloc[5]["effmax5"], 0.0005)
         self.assertAlmostEqual(frame.iloc[5]["efficiency"], 0.002)
+
+    def test_reversal_features_exclude_current_day(self):
+        records = []
+        start = date(2025, 1, 1)
+        for offset in range(61):
+            current = int((start + timedelta(days=offset)).strftime("%Y%m%d"))
+            high = 3000 if offset == 60 else 2000
+            close = 1050 if offset == 60 else 1000
+            records.append(
+                struct.pack("<iiiiifii", current, 1000, high, 950, close, float(close * 1000), 1000, 0)
+            )
+        frame = parse_entry(io.BytesIO(b"".join(records)), "SZ", "000001")
+        self.assertAlmostEqual(frame.iloc[60]["prior_high60"], 20.0)
+        self.assertAlmostEqual(frame.iloc[60]["prior_close_high3"], 10.0)
+
+    def test_reversal_feature_columns_use_supported_periods(self):
+        _, _, _, bottom = sql_feature_columns(
+            {
+                "bottomEnabled": True,
+                "bottomLookback": 60,
+                "bottomDrawdownPct": 20,
+                "bottomConfirmDays": 3,
+            }
+        )
+        self.assertEqual(bottom, ("prior_high60", "prior_close_high3"))
 
 
 if __name__ == "__main__":

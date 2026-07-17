@@ -245,6 +245,16 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.018); }
 .progress-row > div { flex: 1; height: 4px; background: #232e42; border-radius: 3px; overflow: hidden; }
 .progress-row i { display: block; height: 100%; background: var(--accent); transition: width 0.15s; }
 .progress-row span { width: 34px; color: var(--muted); font: 10px ui-monospace, monospace; }
+.job-progress-detail { display: flex; flex-wrap: wrap; gap: 7px; margin: 9px 20px 0; }
+.job-progress-detail span { padding: 4px 7px; border: 1px solid var(--border); border-radius: 5px; background: rgba(7, 11, 19, 0.28); color: var(--muted); font: 9px ui-monospace, monospace; }
+.parameter-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.parameter-chip { display: inline-flex; align-items: baseline; gap: 5px; padding: 5px 8px; border: 1px solid var(--border); background: rgba(7, 11, 19, 0.32); border-radius: 5px; white-space: nowrap; }
+.parameter-chip small { color: var(--muted-2); font: 9px ui-monospace, monospace; }
+.parameter-chip strong { color: #dce5f2; font: 10px ui-monospace, monospace; }
+.strategy-summary-panel { padding-bottom: 20px; }
+.strategy-summary-panel > .parameter-chips { padding: 0 20px; }
+.parameter-combo-cell { min-width: 540px; white-space: normal; }
+.parameter-combo-cell .parameter-chip { padding: 3px 6px; }
 .best-card { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 24px; padding: 17px 20px; border: 1px solid rgba(255, 83, 94, 0.28); border-radius: 11px; background: linear-gradient(90deg, rgba(255, 83, 94, 0.1), rgba(17, 24, 39, 0.85) 55%); }
 .best-card > div:first-child span { display: block; color: #ff9ca3; font-size: 10px; }
 .best-card > div:first-child strong { font: 26px ui-monospace, monospace; }
